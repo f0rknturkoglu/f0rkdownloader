@@ -14,7 +14,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -51,19 +51,20 @@ jobs:
           Copy-Item README.md "$portable/README.md"
           Compress-Archive -Path "$portable/*" -DestinationPath "dist/ForkDownloader-$v-x64-portable.zip"
           wix build installer/main.wxs -arch x64 -d Version=$v -o "dist/ForkDownloader-$v-x64.msi"
+          Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue
           Get-ChildItem dist -File | Get-FileHash -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content dist/SHA256SUMS.txt
           Get-ChildItem dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ForkDownloader-${{ steps.ver.outputs.version }}-windows
           path: dist/*
 
       - name: GitHub Release
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true
