@@ -155,28 +155,80 @@ pub async fn download_and_install_pot_plugin(plugins_dir: &Path) -> Result<PathB
 
 use zip::ZipArchive;
 
-/// İsteğe bağlı yerel `bgutil-pot-server` alt sürecini yönetir.
-#[allow(dead_code)]
+/// Yerel PO Token sunucusu ikilisi (`bgutil-ytdlp-pot-provider-rs`).
+pub fn pot_server_path(bin_dir: &Path) -> PathBuf {
+    bin_dir.join("bgutil-pot.exe")
+}
+
+const POT_SERVER_URL: &str = "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-windows-x86_64.exe";
+
+/// Yerel sunucu ikilisini `bin/` klasörüne indirir.
+pub async fn install_pot_server(
+    bin_dir: &Path,
+    progress: impl Fn(String) + Send + Sync,
+) -> Result<PathBuf> {
+    let client = crate::engine::http_client()?;
+    let dest = pot_server_path(bin_dir);
+    crate::engine::download_with_progress(&client, POT_SERVER_URL, &dest, |done, total| {
+        progress(format!(
+            "PO Token sunucusu indiriliyor {}",
+            crate::engine::progress_text(done, total)
+        ));
+    })
+    .await?;
+    Ok(dest)
+}
+
+/// `http://127.0.0.1:4416` gibi bir adresten port numarasını çıkarır.
+pub fn port_from_base_url(base_url: &str) -> u16 {
+    base_url
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(4416)
+}
+
+/// Uygulamanın başlattığı yerel `bgutil-pot server` alt süreci.
+/// Uygulama kapanınca (çökme dahil) job object sayesinde birlikte sonlanır.
 pub struct ManagedPotServer {
     child: Child,
 }
 
-#[allow(dead_code)]
 impl ManagedPotServer {
     pub fn start(bin_path: &Path, port: u16) -> Result<Self> {
         if !bin_path.is_file() {
-            bail!("PO Token sunucu ikilisi bulunamadı: {}", bin_path.display());
+            bail!("PO Token sunucusu bulunamadı: {}", bin_path.display());
         }
         let mut cmd = hidden_command(bin_path);
-        cmd.arg("--port").arg(port.to_string());
+        cmd.args(["server", "--host", "127.0.0.1", "--port"])
+            .arg(port.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
         let child = cmd
             .spawn()
             .with_context(|| format!("PO Token sunucusu başlatılamadı: {}", bin_path.display()))?;
+        #[cfg(windows)]
+        crate::system::win::bind_child_to_app(&child);
         Ok(Self { child })
     }
 
-    pub async fn stop(&mut self) {
-        let _ = self.child.kill().await;
+    /// Süreç hâlâ çalışıyor mu?
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+impl Drop for ManagedPotServer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -227,6 +279,13 @@ pub fn is_within_schedule_window(now_hhmm: &str, start_hhmm: &str, end_hhmm: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_port_from_base_url() {
+        assert_eq!(port_from_base_url("http://127.0.0.1:4416"), 4416);
+        assert_eq!(port_from_base_url("http://127.0.0.1:8080/"), 8080);
+        assert_eq!(port_from_base_url("garbage"), 4416);
+    }
 
     #[test]
     fn evaluates_daytime_and_overnight_schedule_windows() {

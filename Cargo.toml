@@ -1,8 +1,10 @@
 [package]
 name = "forkdownloader"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Windows için saf Rust, GPUI + gpui-kit tabanlı YouTube medya indirici ve arşivleyici"
+repository = "https://github.com/f0rknturkoglu/f0rkdownloader"
+authors = ["Furkan Turkoglu"]
 
 [dependencies]
 # UI (GPUI + gpui-component + assets bundled via gpui-kit 0.11.0)
@@ -21,23 +23,30 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# HTTP downloads & zip extraction (Faz 2 binary updater)
+# HTTP downloads & zip extraction (binary updater, whisper.cpp, PO Token sunucusu)
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "json"] }
 futures-util = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
-# --- Faz 3 (WebView2 Auth) ---
+# Storyboard kare kırpma ve tepsi ikonu çözme
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-# --- Faz 4 (SQLite, Tray & Windows Notifications) ---
+windows-registry = "0.6"
+raw-window-handle = "0.6"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tray-icon = "0.27.0"
-notify-rust = "4.19.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

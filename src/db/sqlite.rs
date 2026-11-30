@@ -181,6 +181,11 @@ impl Database {
                 new_items_found INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS watchlist_seen (
+                video_id TEXT PRIMARY KEY,
+                seen_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -259,19 +264,6 @@ impl Database {
         Ok(())
     }
 
-    /// `--download-archive` mantığıyla videonun daha önce indirilip indirilmediğini denetler.
-    pub fn is_video_archived(&self, video_id: &str) -> Result<bool> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SQLite kilidi bozuldu"))?;
-        let exists: i64 = guard.query_row(
-            "SELECT EXISTS(SELECT 1 FROM downloads WHERE video_id = ?1)",
-            params![video_id],
-            |row| row.get(0),
-        )?;
-        Ok(exists != 0)
-    }
 
     /// İndirme geçmişini FTS5 (başlık, kanal, açıklama, yorum) ve LIKE geri dönüşüyle arar.
     pub fn list_downloads(&self, query: &str, limit: usize) -> Result<Vec<DownloadHistoryEntry>> {
@@ -502,6 +494,53 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_watchlist_interval(&self, id: i64, minutes: u32) -> Result<()> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite kilidi bozuldu"))?;
+        guard.execute(
+            "UPDATE watchlist SET interval_minutes = ?1 WHERE id = ?2",
+            params![minutes.max(5) as i64, id],
+        )?;
+        Ok(())
+    }
+
+    /// İzleme listesinin gördüğü (kuyruğa aldığı veya mevcut sayıp atladığı) videoları işaretler.
+    /// Böylece indirme sürerken ya da başarısız olduğunda bir sonraki tarama aynı videoyu
+    /// tekrar kuyruğa almaz.
+    pub fn mark_videos_seen(&self, video_ids: &[String]) -> Result<()> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite kilidi bozuldu"))?;
+        let now = unix_now_secs();
+        let tx = guard.transaction()?;
+        for id in video_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO watchlist_seen (video_id, seen_at) VALUES (?1, ?2)",
+                params![id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Video daha önce indirildi mi ya da izleme listesi tarafından görüldü mü?
+    pub fn is_video_known(&self, video_id: &str) -> Result<bool> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SQLite kilidi bozuldu"))?;
+        let exists: i64 = guard.query_row(
+            "SELECT EXISTS(SELECT 1 FROM downloads WHERE video_id = ?1)
+                 OR EXISTS(SELECT 1 FROM watchlist_seen WHERE video_id = ?1)",
+            params![video_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     pub fn remove_watchlist_entry(&self, id: i64) -> Result<()> {
         let guard = self
             .conn
@@ -615,8 +654,8 @@ mod tests {
         )
         .expect("record download");
 
-        assert!(db.is_video_archived("dQw4w9WgXcQ").expect("archived"));
-        assert!(!db.is_video_archived("other123").expect("not archived"));
+        assert!(db.is_video_known("dQw4w9WgXcQ").expect("archived"));
+        assert!(!db.is_video_known("other123").expect("not archived"));
 
         let matches = db.list_downloads("GPUI", 20).expect("search");
         assert_eq!(matches.len(), 1);
@@ -683,6 +722,21 @@ mod tests {
             extract_video_id_from_url("https://www.youtube.com/shorts/shortID42").as_deref(),
             Some("shortID42")
         );
+    }
+
+    #[test]
+    fn watchlist_seen_videos_are_known_and_interval_updates() {
+        let db = Database::open_in_memory().expect("db");
+        assert!(!db.is_video_known("abc").expect("known"));
+        db.mark_videos_seen(&["abc".to_string(), "abc".to_string()])
+            .expect("seen");
+        assert!(db.is_video_known("abc").expect("known"));
+
+        db.add_watchlist_entry("https://www.youtube.com/@kanal", "kanal", 15)
+            .expect("add");
+        let id = db.list_watchlist().expect("list")[0].id;
+        db.update_watchlist_interval(id, 60).expect("interval");
+        assert_eq!(db.list_watchlist().expect("list")[0].interval_minutes, 60);
     }
 
     #[test]

@@ -10,12 +10,14 @@ use crate::engine::potoken::{PotServerStatus, current_local_hhmm, is_within_sche
 use crate::engine::queue::{QueueItem, QueueManager};
 use crate::engine::updater::{BinaryPaths, BinaryStatus, ReleaseChannel};
 use crate::engine::whisper::{WhisperConfig, generate_transcript};
+pub use crate::engine::app_data_dir;
 use crate::engine::ytdlp::{
     CodecPreference, DEFAULT_FILENAME_TEMPLATE, DownloadRequest, DownloadStatus, MediaMetadata,
     PlaylistEntry, ProgressUpdate, QualityPreset, SponsorBlockConfig, TrimRange,
 };
 use crate::system::ipc::{DEFAULT_IPC_PORT, generate_ipc_token};
-use crate::system::{TrayCommand, send_windows_notification};
+use crate::engine::storyboard::StoryboardFrame;
+use crate::system::TrayCommand;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -93,6 +95,10 @@ pub struct ToastMessage {
 pub struct PersistedSettings {
     /// `false` = Basit Mod (yalnızca kalite seçimi), `true` = Gelişmiş (Power User) Mod.
     pub power_mode: bool,
+    /// Pencere kapatılınca uygulama tepside çalışmaya devam eder.
+    pub close_to_tray: bool,
+    /// PO Token etkinse yerel sunucuyu açılışta başlat.
+    pub pot_server_autostart: bool,
     pub dark_mode: bool,
     pub gpu_encoder: GpuEncoder,
     pub release_channel: ReleaseChannel,
@@ -135,6 +141,8 @@ impl Default for PersistedSettings {
     fn default() -> Self {
         Self {
             power_mode: false,
+            close_to_tray: true,
+            pot_server_autostart: true,
             dark_mode: true,
             gpu_encoder: GpuEncoder::Auto,
             release_channel: ReleaseChannel::Stable,
@@ -190,6 +198,15 @@ pub struct WatchlistScanResult {
     pub watchlist_id: i64,
     pub source_name: String,
     pub new_entries: Vec<PlaylistEntry>,
+    /// Bu kaynak taranamadıysa hata metni (diğer kaynaklar taranmaya devam eder).
+    pub error: Option<String>,
+}
+
+/// Arka planda indirilip kurulan isteğe bağlı araçlar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    PotServer,
+    Whisper,
 }
 
 /// Tokio arka plan görevlerinden GPUI arayüzüne iletilen olaylar.
@@ -216,7 +233,23 @@ pub enum AppEvent {
         error: Option<String>,
     },
     WhisperFinished(Result<PathBuf, String>),
-    WatchlistScanFinished(Result<Vec<WatchlistScanResult>, String>),
+    WatchlistScanFinished {
+        result: Result<Vec<WatchlistScanResult>, String>,
+        manual: bool,
+    },
+    WatchlistChanged,
+    StoryboardReady {
+        video_id: String,
+        result: Result<Vec<StoryboardFrame>, String>,
+    },
+    ToolProgress {
+        tool: ToolKind,
+        note: String,
+    },
+    ToolInstalled {
+        tool: ToolKind,
+        result: Result<(), String>,
+    },
     ExternalEnqueue {
         url: String,
         title_hint: Option<String>,
@@ -234,6 +267,7 @@ pub struct AppState {
     pub active_route: NavRoute,
     pub sidebar_collapsed: bool,
     pub power_mode: bool,
+    pub close_to_tray: bool,
     pub dark_mode: bool,
     pub tokio_handle: tokio::runtime::Handle,
     pub event_tx: mpsc::UnboundedSender<AppEvent>,
@@ -251,6 +285,17 @@ pub struct AppState {
     pub cookies_path: PathBuf,
     pub last_toast: Option<ToastMessage>,
     pub last_toast_at: Option<std::time::Instant>,
+    /// GPUI ana iş parçacığında gösterilmeyi bekleyen sistem bildirimleri (başlık, gövde).
+    pub pending_notifications: Vec<(String, String)>,
+    /// Analiz edilen videonun storyboard kareleri.
+    pub storyboard_frames: Vec<StoryboardFrame>,
+    pub storyboard_loading: bool,
+    /// İsteğe bağlı araç kurulumları (PO Token sunucusu, Whisper).
+    pub installing_tool: Option<ToolKind>,
+    pub tool_note: Option<String>,
+    pub pot_server_autostart: bool,
+    /// İzleme listesine eklerken kanaldaki mevcut videoları da indir.
+    pub watchlist_include_existing: bool,
 
     // Faz 2: Analiz & İndirme Motoru + Kuyruk
     pub is_analyzing: bool,
@@ -387,6 +432,7 @@ impl AppState {
             active_route: NavRoute::Download,
             sidebar_collapsed: false,
             power_mode: persisted.power_mode,
+            close_to_tray: persisted.close_to_tray,
             dark_mode: persisted.dark_mode,
             tokio_handle,
             event_tx,
@@ -407,6 +453,13 @@ impl AppState {
             cookies_path,
             last_toast: None,
             last_toast_at: None,
+            pending_notifications: Vec::new(),
+            storyboard_frames: Vec::new(),
+            storyboard_loading: false,
+            installing_tool: None,
+            tool_note: None,
+            pot_server_autostart: persisted.pot_server_autostart,
+            watchlist_include_existing: false,
             is_analyzing: false,
             analyzed_media: None,
             selected_preset: persisted.selected_preset,
@@ -466,6 +519,8 @@ impl AppState {
         };
         let snapshot = PersistedSettings {
             power_mode: self.power_mode,
+            close_to_tray: self.close_to_tray,
+            pot_server_autostart: self.pot_server_autostart,
             dark_mode: self.dark_mode,
             gpu_encoder: self.gpu_encoder,
             release_channel: self.release_channel,
@@ -578,6 +633,13 @@ impl AppState {
         false
     }
 
+    /// Masaüstü bildirimini sıraya alır (ayar kapalıysa yok sayılır).
+    pub fn notify(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        if self.notifications_enabled {
+            self.pending_notifications.push((title.into(), body.into()));
+        }
+    }
+
     pub fn dismiss_toast(&mut self) {
         self.last_toast = None;
         self.last_toast_at = None;
@@ -636,6 +698,9 @@ impl AppState {
             }
         };
 
+        // Kırpma aralığı yalnızca analiz edilen videoya aittir; başka URL'lere uygulanmaz.
+        let trim_applies = self.analyzed_media.as_ref().is_some_and(|m| m.url == url);
+
         let custom_format_id = if power
             && self
             .analyzed_media
@@ -673,7 +738,7 @@ impl AppState {
                 _ => effective_gpu,
             },
             cookies_file,
-            trim: if power { self.active_trim_range() } else { None },
+            trim: if power && trim_applies { self.active_trim_range() } else { None },
             sponsorblock,
             embed_metadata: self.embed_metadata,
             embed_thumbnail: self.embed_thumbnail,
@@ -797,6 +862,8 @@ impl AppState {
             }
             AppEvent::MetadataLoaded(meta) => {
                 self.is_analyzing = false;
+                self.storyboard_frames.clear();
+                self.storyboard_loading = meta.storyboard.is_some() && !meta.is_playlist;
                 self.analyzed_thumbnail_path = None;
                 self.selected_custom_format_id = None;
                 if let Some(dur) = meta.duration_seconds
@@ -940,10 +1007,8 @@ impl AppState {
                                 None,
                             );
                             if self.notifications_enabled {
-                                send_windows_notification(
-                                    "ForkDownloader · İndirme Tamamlandı",
-                                    format!("{title} ({channel})"),
-                                );
+                                self.pending_notifications
+                                    .push(("İndirme tamamlandı".to_string(), title.clone()));
                             }
 
                             if let Some(media_path) = output_file.clone() {
@@ -980,8 +1045,10 @@ impl AppState {
                             {
                                 let cfg = self.whisper_config.clone();
                                 let tx = self.event_tx.clone();
+                                let ffmpeg = self.binary_paths.ffmpeg.clone();
+                                let bin_dir = self.binary_paths.bin_dir.clone();
                                 self.tokio_handle.spawn(async move {
-                                    let res = generate_transcript(&media_path, &cfg)
+                                    let res = generate_transcript(&media_path, &ffmpeg, &bin_dir, &cfg)
                                         .await
                                         .map_err(|e| e.to_string());
                                     let _ = tx.send(AppEvent::WhisperFinished(res));
@@ -996,7 +1063,8 @@ impl AppState {
                         let msg = error.unwrap_or_else(|| "Bilinmeyen hata".to_string());
                         self.push_toast(ToastLevel::Error, format!("İndirme hatası: {msg}"), None);
                         if self.notifications_enabled {
-                            send_windows_notification("ForkDownloader · İndirme Hatası", msg);
+                            self.pending_notifications
+                            .push(("İndirme başarısız".to_string(), msg.clone()));
                         }
                     }
                     _ => {}
@@ -1025,15 +1093,26 @@ impl AppState {
                 }
                 true
             }
-            AppEvent::WatchlistScanFinished(res) => {
-                self.is_scanning_watchlist = false;
-                match res {
+            AppEvent::WatchlistScanFinished { result, manual } => {
+                if manual {
+                    self.is_scanning_watchlist = false;
+                }
+                match result {
                     Ok(batches) => {
+                        let start_now = self.schedule_allows_download_now();
                         let mut queued_total = 0usize;
+                        let mut failed_sources = Vec::new();
                         for batch in batches {
+                            if let Some(err) = batch.error {
+                                failed_sources.push(format!("{}: {err}", batch.source_name));
+                                continue;
+                            }
                             let count = batch.new_entries.len() as u32;
                             if let Some(db) = &self.db {
                                 let _ = db.update_watchlist_checked(batch.watchlist_id, count);
+                                let ids: Vec<String> =
+                                    batch.new_entries.iter().map(|e| e.video_id.clone()).collect();
+                                let _ = db.mark_videos_seen(&ids);
                             }
                             for entry in batch.new_entries {
                                 let req = self.build_download_request(
@@ -1042,13 +1121,17 @@ impl AppState {
                                     entry.channel.clone().or_else(|| Some(batch.source_name.clone())),
                                 );
                                 let task_id = self.enqueue_request(req.clone());
-                                self.queue_manager.start_task(
-                                    task_id,
-                                    self.binary_paths.ytdlp.clone(),
-                                    req,
-                                    self.event_tx.clone(),
-                                    &self.tokio_handle,
-                                );
+                                // Zaman penceresi dışındaysa sırada bekler; pencere açılınca
+                                // `dispatch_queued_if_scheduled` başlatır.
+                                if start_now {
+                                    self.queue_manager.start_task(
+                                        task_id,
+                                        self.binary_paths.ytdlp.clone(),
+                                        req,
+                                        self.event_tx.clone(),
+                                        &self.tokio_handle,
+                                    );
+                                }
                                 queued_total += 1;
                             }
                         }
@@ -1059,27 +1142,69 @@ impl AppState {
                                 format!("İzleme listesinden {queued_total} yeni video kuyruğa eklendi"),
                                 None,
                             );
-                            if self.notifications_enabled {
-                                send_windows_notification(
-                                    "ForkDownloader · Yeni Videolar Bulundu",
-                                    format!("{queued_total} yeni video otomatik kuyruğa alındı."),
-                                );
-                            }
-                        } else {
+                            self.notify(
+                                "Yeni videolar",
+                                format!("İzleme listesinden {queued_total} video kuyruğa alındı."),
+                            );
+                        } else if manual && failed_sources.is_empty() {
+                            self.push_toast(ToastLevel::Info, "Yeni video yok.", None);
+                        }
+                        if manual && !failed_sources.is_empty() {
                             self.push_toast(
-                                ToastLevel::Info,
-                                "İzleme listesi tarandı: yeni video bulunamadı.",
+                                ToastLevel::Warning,
+                                format!("Taranamayan kaynak: {}", failed_sources.join(" · ")),
                                 None,
                             );
                         }
                     }
                     Err(err) => {
-                        self.push_toast(
-                            ToastLevel::Error,
-                            format!("İzleme listesi tarama hatası: {err}"),
-                            None,
-                        );
+                        if manual {
+                            self.push_toast(
+                                ToastLevel::Error,
+                                format!("İzleme listesi taranamadı: {err}"),
+                                None,
+                            );
+                        }
                     }
+                }
+                true
+            }
+            AppEvent::WatchlistChanged => {
+                self.reload_watchlist();
+                true
+            }
+            AppEvent::StoryboardReady { video_id, result } => {
+                if self.analyzed_media.as_ref().is_none_or(|m| m.id != video_id) {
+                    return false;
+                }
+                self.storyboard_loading = false;
+                match result {
+                    Ok(frames) => self.storyboard_frames = frames,
+                    Err(err) => warn!(%err, "Storyboard alınamadı"),
+                }
+                true
+            }
+            AppEvent::ToolProgress { tool, note } => {
+                if self.installing_tool == Some(tool) {
+                    self.tool_note = Some(note);
+                    return true;
+                }
+                false
+            }
+            AppEvent::ToolInstalled { tool, result } => {
+                self.installing_tool = None;
+                self.tool_note = None;
+                let name = match tool {
+                    ToolKind::PotServer => "PO Token sunucusu",
+                    ToolKind::Whisper => "Whisper",
+                };
+                match result {
+                    Ok(()) => self.push_toast(ToastLevel::Success, format!("{name} kuruldu."), None),
+                    Err(err) => self.push_toast(
+                        ToastLevel::Error,
+                        format!("{name} kurulamadı: {err}"),
+                        None,
+                    ),
                 }
                 true
             }
@@ -1207,7 +1332,7 @@ mod tests {
     use super::{AppEvent, AppState, NavRoute};
     use crate::db::sqlite::Database;
     use crate::engine::ffmpeg::GpuEncoder;
-    use crate::engine::ytdlp::{DownloadStatus, ProgressUpdate, QualityPreset};
+    use crate::engine::ytdlp::{DownloadStatus, MediaMetadata, ProgressUpdate, QualityPreset};
     use std::path::PathBuf;
 
     #[test]
@@ -1303,6 +1428,28 @@ mod tests {
         state.trim_end_sec = Some(80);
         state.trim_duration_sec = 200;
         state.sponsorblock.remove_sponsors = true;
+        // Kırpma yalnızca analiz edilen videoya uygulanır.
+        state.analyzed_media = Some(MediaMetadata {
+            id: "123".to_string(),
+            url: "https://youtube.com/watch?v=123".to_string(),
+            title: "Test".to_string(),
+            channel: None,
+            duration_seconds: Some(200),
+            thumbnail_url: None,
+            is_playlist: false,
+            entry_count: None,
+            formats: Vec::new(),
+            description: None,
+            subtitle_langs: Vec::new(),
+            storyboard: None,
+        });
+
+        let other = state.build_download_request(
+            "https://youtube.com/watch?v=other".to_string(),
+            None,
+            None,
+        );
+        assert!(other.trim.is_none(), "kırpma başka videoya sızmamalı");
 
         let req = state.build_download_request(
             "https://youtube.com/watch?v=123".to_string(),

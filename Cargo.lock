@@ -1776,12 +1776,13 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forkdownloader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "futures-util",
  "gpui-kit",
- "notify-rust",
+ "image",
+ "raw-window-handle",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1793,6 +1794,8 @@ dependencies = [
  "tray-icon",
  "webview2-com",
  "windows 0.62.2",
+ "windows-registry 0.6.1",
+ "winresource",
  "zip",
 ]
 
@@ -8620,6 +8623,16 @@ checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "toml 1.2.3+spec-1.1.0",
+ "version_check",
 ]
 
 [[package]]

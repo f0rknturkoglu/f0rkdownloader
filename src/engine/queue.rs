@@ -106,10 +106,24 @@ impl QueueManager {
         }
     }
 
-    pub fn set_max_concurrent(&mut self, max_concurrent: usize) {
+    /// Eşzamanlı indirme limitini, bekleyen ve çalışan görevleri bozmadan değiştirir.
+    /// Semafor yeniden oluşturulmaz: sırada bekleyenler eski limite takılı kalıyordu.
+    pub fn set_max_concurrent(&mut self, max_concurrent: usize, handle: &tokio::runtime::Handle) {
         let clamped = max_concurrent.clamp(1, 8);
+        let old = self.max_concurrent;
         self.max_concurrent = clamped;
-        self.semaphore = Arc::new(Semaphore::new(clamped));
+        if clamped > old {
+            self.semaphore.add_permits(clamped - old);
+        } else if clamped < old {
+            // Çalışan indirmeleri kesmeden, izinler serbest kaldıkça fazlasını geri al.
+            let semaphore = Arc::clone(&self.semaphore);
+            let diff = (old - clamped) as u32;
+            handle.spawn(async move {
+                if let Ok(permits) = semaphore.acquire_many_owned(diff).await {
+                    permits.forget();
+                }
+            });
+        }
     }
 
     pub fn start_task(
@@ -196,7 +210,8 @@ impl QueueManager {
             let mut cmd = hidden_command(&ytdlp_path);
             cmd.args(&args)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
 
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
@@ -211,6 +226,9 @@ impl QueueManager {
                     return;
                 }
             };
+            // Uygulama kapanırsa yarım kalan yt-dlp/ffmpeg süreçleri yetim kalmasın.
+            #[cfg(windows)]
+            crate::system::win::bind_child_to_app(&child);
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -386,7 +404,27 @@ pub fn format_duration(total_seconds: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_bytes, format_duration, format_speed};
+    use super::{QueueManager, format_bytes, format_duration, format_speed};
+
+    #[test]
+    fn resizes_concurrency_without_replacing_semaphore() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let mut qm = QueueManager::new(2);
+        let sem = std::sync::Arc::clone(&qm.semaphore);
+        qm.set_max_concurrent(5, rt.handle());
+        assert!(std::sync::Arc::ptr_eq(&sem, &qm.semaphore));
+        assert_eq!(qm.semaphore.available_permits(), 5);
+        qm.set_max_concurrent(1, rt.handle());
+        rt.block_on(async {
+            for _ in 0..50 {
+                if qm.semaphore.available_permits() == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        assert_eq!(qm.semaphore.available_permits(), 1);
+    }
 
     #[test]
     fn formats_human_readable_sizes_speeds_and_durations() {

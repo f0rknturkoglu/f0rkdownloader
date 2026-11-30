@@ -1,11 +1,18 @@
 pub mod ipc;
+#[cfg(windows)]
+pub mod win;
 
 use crate::state::AppEvent;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+/// Uygulama ikonu (256 px PNG); bildirimlerde kullanılır.
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+/// Sistem tepsisi ikonu (32 px PNG).
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../assets/icon-32.png");
 
 /// Sistem tepsisi menüsünden gelen kullanıcı komutları.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,8 +30,9 @@ pub struct TrayController {
 impl TrayController {
     /// Sistem tepsisi simgesini oluşturur ve menü olaylarını `AppEvent::TrayAction` olarak iletir.
     pub fn start(event_tx: mpsc::UnboundedSender<AppEvent>) -> Option<Self> {
-        let icon_rgba = build_tray_icon_rgba();
-        let icon = match Icon::from_rgba(icon_rgba, 32, 32) {
+        let icon = match decode_png_rgba(TRAY_ICON_PNG)
+            .and_then(|(rgba, w, h)| Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string()))
+        {
             Ok(i) => i,
             Err(err) => {
                 warn!(%err, "Sistem tepsisi ikonu oluşturulamadı");
@@ -32,11 +40,12 @@ impl TrayController {
             }
         };
 
-        let show_item = MenuItem::with_id("tray-show", "ForkDownloader'ı Göster", true, None);
-        let queue_item = MenuItem::with_id("tray-queue", "Kuyruğu Aç", true, None);
+        let show_item = MenuItem::with_id("tray-show", "Göster", true, None);
+        let queue_item = MenuItem::with_id("tray-queue", "Kuyruk", true, None);
+        let separator = PredefinedMenuItem::separator();
         let quit_item = MenuItem::with_id("tray-quit", "Çıkış", true, None);
 
-        let menu = match Menu::with_items(&[&show_item, &queue_item, &quit_item]) {
+        let menu = match Menu::with_items(&[&show_item, &queue_item, &separator, &quit_item]) {
             Ok(m) => m,
             Err(err) => {
                 warn!(%err, "Sistem tepsisi menüsü oluşturulamadı");
@@ -44,6 +53,7 @@ impl TrayController {
             }
         };
 
+        let menu_tx = event_tx.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let cmd = match event.id().0.as_str() {
                 "tray-show" => Some(TrayCommand::ShowWindow),
@@ -52,13 +62,26 @@ impl TrayController {
                 _ => None,
             };
             if let Some(cmd) = cmd {
-                let _ = event_tx.send(AppEvent::TrayAction(cmd));
+                let _ = menu_tx.send(AppEvent::TrayAction(cmd));
             }
         })));
 
+        // Tepsi ikonuna sol tıklama pencereyi geri getirir.
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let _ = event_tx.send(AppEvent::TrayAction(TrayCommand::ShowWindow));
+            }
+        }));
+
         match TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("ForkDownloader · YouTube İndirici")
+            .with_menu_on_left_click(false)
+            .with_tooltip("ForkDownloader")
             .with_icon(icon)
             .build()
         {
@@ -74,50 +97,13 @@ impl TrayController {
     }
 }
 
-/// Programatik 32×32 RGBA uygulama simgesi üretir (harici `.ico` dosyası gerektirmez).
-pub fn build_tray_icon_rgba() -> Vec<u8> {
-    const SIZE: usize = 32;
-    let mut buf = vec![0u8; SIZE * SIZE * 4];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = (y * SIZE + x) * 4;
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= 14.5 {
-                // YouTube kırmızı dairesi içinde beyaz oynatma/indirme üçgeni
-                let in_arrow =
-                    x >= 12 && x <= 21 && (y as i32 - 16).abs() <= ((21 - x as i32) * 5 / 9 + 1);
-                if in_arrow {
-                    buf[idx] = 255;
-                    buf[idx + 1] = 255;
-                    buf[idx + 2] = 255;
-                    buf[idx + 3] = 255;
-                } else {
-                    buf[idx] = 220;
-                    buf[idx + 1] = 38;
-                    buf[idx + 2] = 38;
-                    buf[idx + 3] = 255;
-                }
-            }
-        }
-    }
-    buf
-}
-
-/// UI thread'ini bloklamadan yerel Windows bildirimi gönderir.
-pub fn send_windows_notification(title: impl Into<String>, body: impl Into<String>) {
-    let title = title.into();
-    let body = body.into();
-    std::thread::spawn(move || {
-        if let Err(err) = notify_rust::Notification::new()
-            .summary(&title)
-            .body(&body)
-            .show()
-        {
-            debug!(%err, "Masaüstü bildirimi gösterilemedi");
-        }
-    });
+/// Gömülü PNG'yi RGBA piksel dizisine çözer.
+pub fn decode_png_rgba(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((img.into_raw(), w, h))
 }
 
 /// Dosyayı veya klasörü Windows Dosya Gezgini'nde açar / seçili gösterir.
@@ -156,11 +142,14 @@ pub fn open_in_explorer(path: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::build_tray_icon_rgba;
+    use super::{APP_ICON_PNG, TRAY_ICON_PNG, decode_png_rgba};
 
     #[test]
-    fn tray_icon_rgba_has_expected_32x32_byte_length() {
-        let rgba = build_tray_icon_rgba();
+    fn embedded_icons_decode_to_expected_sizes() {
+        let (rgba, w, h) = decode_png_rgba(TRAY_ICON_PNG).expect("tray icon");
+        assert_eq!((w, h), (32, 32));
         assert_eq!(rgba.len(), 32 * 32 * 4);
+        let (_, w, h) = decode_png_rgba(APP_ICON_PNG).expect("app icon");
+        assert_eq!((w, h), (256, 256));
     }
 }

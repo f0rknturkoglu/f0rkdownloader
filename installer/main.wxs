@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ForkDownloader MSI (WiX v5). Kullanıcı başına kurulur: yönetici izni istemez,
+  %LOCALAPPDATA%\Programs\ForkDownloader altına yazar.
+  Derleme: wix build installer/main.wxs -arch x64 -d Version=0.3.0 -o ForkDownloader.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ForkDownloader"
+           Manufacturer="Furkan Turkoglu"
+           Version="$(var.Version)"
+           UpgradeCode="6F0B3E5C-4C1E-4B7A-9E58-0C2D7A1F5B21"
+           Scope="perUser"
+           Compressed="yes"
+           Language="1055"
+           Codepage="1254">
+    <SummaryInformation Description="ForkDownloader - YouTube indirici" />
+    <MajorUpgrade DowngradeErrorMessage="Daha yeni bir ForkDownloader sürümü zaten kurulu." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/f0rknturkoglu/f0rkdownloader" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="ForkDownloader" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="ForkDownloader">
+      <Component Id="AppExe" Directory="INSTALLFOLDER" Guid="B6E1C2D4-7A3F-4E2B-9D11-3C5A8F0E7B42">
+        <File Id="ForkDownloaderExe" Source="target\release\forkdownloader.exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\ForkDownloader" Name="InstallDir"
+                       Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+
+      <!-- Başlat menüsü kısayolu; AUMID bildirimlerin uygulama adı/ikonuyla görünmesini sağlar. -->
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="0D4F7B19-5E62-4C8A-A3B7-91E2F6C4D850">
+        <Shortcut Id="AppShortcut"
+                  Name="ForkDownloader"
+                  Description="YouTube video ve ses indirici"
+                  Target="[INSTALLFOLDER]forkdownloader.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="ForkDownloader.App" />
+        </Shortcut>
+        <RegistryValue Root="HKCU" Key="Software\ForkDownloader" Name="StartMenuShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

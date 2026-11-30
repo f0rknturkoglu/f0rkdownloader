@@ -1,6 +1,8 @@
 use crate::engine::ffmpeg::GpuEncoder;
 use crate::engine::updater::ReleaseChannel;
-use crate::engine::whisper::TranscriptFormat;
+use crate::engine::potoken::{is_pot_plugin_installed, pot_server_path};
+use crate::engine::whisper::{self, TranscriptFormat, WHISPER_LANGUAGES, WHISPER_MODELS};
+use crate::state::ToolKind;
 use crate::ui::app_shell::AppShell;
 use crate::ui::{card_title, page_header, status_pill, surface_card};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -61,10 +63,170 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
             .w_full()
             .gap_4()
             .items_start()
-            .child(render_bridge_card(shell, cx))
-            .child(render_whisper_card(shell, cx)),
+            .child(render_pot_card(shell, cx))
+            .child(render_bridge_card(shell, cx)),
     )
-    .child(render_archive_card(shell, cx))
+    .child(
+        div()
+            .h_flex()
+            .w_full()
+            .gap_4()
+            .items_start()
+            .child(render_whisper_card(shell, cx))
+            .child(render_archive_card(shell, cx)),
+    )
+}
+
+fn render_pot_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let state = &shell.state;
+    let (muted_foreground, secondary, secondary_foreground, success, success_foreground, warning, warning_foreground) = {
+        let theme = cx.theme();
+        (
+            theme.muted_foreground,
+            theme.secondary,
+            theme.secondary_foreground,
+            theme.success,
+            theme.success_foreground,
+            theme.warning,
+            theme.warning_foreground,
+        )
+    };
+    let enabled = state.po_token_config.enabled;
+    let server_installed = pot_server_path(&state.binary_paths.bin_dir).is_file();
+    let server_running = shell.pot_server_running();
+    let installing = state.installing_tool == Some(ToolKind::PotServer);
+    let plugin_installed = state
+        .pot_status
+        .as_ref()
+        .map(|s| s.plugin_installed)
+        .unwrap_or_else(is_pot_plugin_installed);
+    let reachable = state.pot_status.as_ref().is_some_and(|s| s.reachable);
+
+    let header_pill = if !enabled {
+        status_pill("Kapalı", secondary, secondary_foreground)
+    } else if reachable && plugin_installed {
+        status_pill("Hazır", success, success_foreground)
+    } else if !plugin_installed {
+        status_pill("Eklenti eksik", warning, warning_foreground)
+    } else {
+        status_pill("Sunucu yanıt vermiyor", warning, warning_foreground)
+    };
+
+    let mut card = surface_card(cx)
+        .flex_1()
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .child(card_title(IconName::Bot, "PO Token (bot koruması)", cx))
+                .child(header_pill),
+        )
+        .child(
+            Switch::new("po-token-switch")
+                .checked(enabled)
+                .label("İndirmelerde PO Token kullan")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.set_po_token_enabled(*checked, cx);
+                })),
+        );
+
+    if !enabled {
+        return card.into_any_element();
+    }
+
+    // Yerel sunucu
+    let server_row = div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .child(row_label("Yerel sunucu", cx));
+    let server_row = if !server_installed {
+        server_row.child(
+            Button::new("pot-server-install-btn")
+                .primary()
+                .small()
+                .icon(IconName::ArrowDown)
+                .loading(installing)
+                .label("İndir (~46 MB)")
+                .on_click(cx.listener(|this, _, _, cx| this.install_pot_server(cx))),
+        )
+    } else {
+        server_row
+            .child(
+                Button::new("pot-server-toggle-btn")
+                    .small()
+                    .map(|b| if server_running { b.outline() } else { b.primary() })
+                    .icon(if server_running { IconName::Pause } else { IconName::Play })
+                    .label(if server_running { "Durdur" } else { "Başlat" })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pot_server(cx))),
+            )
+            .child(if server_running {
+                status_pill("Çalışıyor", success, success_foreground)
+            } else {
+                status_pill("Durdu", secondary, secondary_foreground)
+            })
+    };
+    card = card.child(server_row);
+
+    if installing && let Some(note) = state.tool_note.clone() {
+        card = card.child(div().text_xs().text_color(muted_foreground).child(note));
+    }
+    if server_installed {
+        card = card.child(
+            Switch::new("pot-autostart-switch")
+                .checked(state.pot_server_autostart)
+                .label("Uygulama açılınca sunucuyu başlat")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.set_pot_server_autostart(*checked, cx);
+                })),
+        );
+    }
+
+    // yt-dlp eklentisi
+    card = card.child(
+        div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .child(row_label("yt-dlp eklentisi", cx))
+            .child(if plugin_installed {
+                status_pill("Kurulu", success, success_foreground)
+            } else {
+                status_pill("Eksik", warning, warning_foreground)
+            })
+            .child(
+                Button::new("pot-install-btn")
+                    .ghost()
+                    .small()
+                    .loading(state.is_installing_pot_plugin)
+                    .label(if plugin_installed { "Yeniden kur" } else { "Kur" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.install_pot_plugin(cx);
+                    })),
+            ),
+    );
+
+    // Adres (harici bir sunucu da kullanılabilir)
+    card.child(
+        div()
+            .h_flex()
+            .items_center()
+            .gap_2()
+            .child(row_label("Adres", cx))
+            .child(div().flex_1().child(Input::new(&shell.po_token_url_input).small()))
+            .child(
+                Button::new("pot-check-btn")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Durumu kontrol et")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.check_pot_health(cx);
+                    })),
+            ),
+    )
+    .into_any_element()
 }
 
 fn row_label(text: &'static str, cx: &App) -> Div {
@@ -125,6 +287,14 @@ fn render_general_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
                 .child(theme_dark),
         )
         .child(notif_switch)
+        .child(
+            Switch::new("settings-tray-switch")
+                .checked(state.close_to_tray)
+                .label("Kapatınca tepside çalışmaya devam et")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.set_close_to_tray(*checked, cx);
+                })),
+        )
         .into_any_element()
 }
 
@@ -173,16 +343,13 @@ fn render_folder_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
 
 fn render_account_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let state = &shell.state;
-    let power = state.power_mode;
-    let (secondary, secondary_foreground, success, success_foreground, warning, warning_foreground) = {
+    let (secondary, secondary_foreground, success, success_foreground) = {
         let theme = cx.theme();
         (
             theme.secondary,
             theme.secondary_foreground,
             theme.success,
             theme.success_foreground,
-            theme.warning,
-            theme.warning_foreground,
         )
     };
     let signed_in = state.auth_status.is_signed_in();
@@ -206,7 +373,7 @@ fn render_account_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
             }))
     });
 
-    let mut card = surface_card(cx)
+    let card = surface_card(cx)
         .flex_1()
         .child(
             div()
@@ -227,64 +394,6 @@ fn render_account_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
                 .child(login_btn)
                 .when_some(logout_btn, |this, btn| this.child(btn)),
         );
-
-    if power {
-        let po_token_switch = Switch::new("po-token-switch")
-            .checked(state.po_token_config.enabled)
-            .label("PO Token (bgutil)")
-            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                this.set_po_token_enabled(*checked, cx);
-            }));
-
-        let pot_status_pill = match &state.pot_status {
-            Some(st) if st.reachable && st.plugin_installed => {
-                status_pill("Hazır", success, success_foreground)
-            }
-            Some(st) if st.reachable || st.plugin_installed => {
-                status_pill(st.detail.clone(), warning, warning_foreground)
-            }
-            Some(_) => status_pill("Yanıt yok", secondary, secondary_foreground),
-            None => status_pill("Bilinmiyor", secondary, secondary_foreground),
-        };
-
-        card = card
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(po_token_switch)
-                    .when(state.po_token_config.enabled, |this| this.child(pot_status_pill)),
-            )
-            .when(state.po_token_config.enabled, |this| {
-                this.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&shell.po_token_url_input).small()))
-                        .child(
-                            Button::new("pot-check-btn")
-                                .outline()
-                                .small()
-                                .label("Kontrol Et")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.check_pot_health(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pot-install-btn")
-                                .outline()
-                                .small()
-                                .loading(state.is_installing_pot_plugin)
-                                .label("Eklentiyi Kur")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.install_pot_plugin(cx);
-                                })),
-                        ),
-                )
-            });
-    }
 
     card.into_any_element()
 }
@@ -575,35 +684,123 @@ fn render_bridge_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
 
 fn render_whisper_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let state = &shell.state;
+    let (muted_foreground, secondary, secondary_foreground, success, success_foreground) = {
+        let theme = cx.theme();
+        (
+            theme.muted_foreground,
+            theme.secondary,
+            theme.secondary_foreground,
+            theme.success,
+            theme.success_foreground,
+        )
+    };
+    let cfg = &state.whisper_config;
+    let ready = whisper::is_ready(&state.binary_paths.bin_dir, cfg);
+    let installing = state.installing_tool == Some(ToolKind::Whisper);
 
     let whisper_switch = Switch::new("whisper-enable-switch")
-        .checked(state.whisper_config.enabled)
-        .label("İndirme sonrası transkript üret")
+        .checked(cfg.enabled)
+        .label("İndirme bitince transkript üret")
         .on_click(cx.listener(|this, checked: &bool, _, cx| {
             this.set_whisper_enabled(*checked, cx);
         }));
+
+    let model_buttons: Vec<_> = WHISPER_MODELS
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(ix, (model, size))| {
+            toggle_button(format!("whisper-model-{ix}"), model, cfg.model == model)
+                .tooltip(size)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_whisper_model(model, cx)))
+        })
+        .collect();
+
+    let lang_buttons: Vec<_> = WHISPER_LANGUAGES
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(ix, (code, label))| {
+            toggle_button(format!("whisper-lang-{ix}"), label, cfg.language == code)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_whisper_language(code, cx)))
+        })
+        .collect();
 
     let format_buttons: Vec<_> = [(TranscriptFormat::Srt, ".srt"), (TranscriptFormat::Txt, ".txt")]
         .into_iter()
         .enumerate()
         .map(|(ix, (fmt, label))| {
-            toggle_button(
-                format!("whisper-fmt-{ix}"),
-                label,
-                state.whisper_config.format == fmt,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_whisper_format(fmt, cx);
-            }))
+            toggle_button(format!("whisper-fmt-{ix}"), label, cfg.format == fmt)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_whisper_format(fmt, cx);
+                }))
         })
         .collect();
 
+    let model_size = WHISPER_MODELS
+        .iter()
+        .find(|(m, _)| *m == cfg.model)
+        .map(|(_, s)| *s)
+        .unwrap_or("");
+
     surface_card(cx)
         .flex_1()
-        .child(card_title(IconName::Mic, "Transkript (Whisper)", cx))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .child(card_title(IconName::Mic, "Transkript (Whisper)", cx))
+                .child(if ready {
+                    status_pill("Hazır", success, success_foreground)
+                } else {
+                    status_pill("Kurulu değil", secondary, secondary_foreground)
+                }),
+        )
         .child(whisper_switch)
-        .when(state.whisper_config.enabled, |this| {
-            this.child(div().h_flex().gap_2().children(format_buttons))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(row_label("Model", cx))
+                .child(div().h_flex().flex_wrap().gap_2().children(model_buttons)),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(row_label("Dil", cx))
+                .children(lang_buttons),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(row_label("Çıktı", cx))
+                .children(format_buttons),
+        )
+        .when(!ready, |this| {
+            this.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("whisper-install-btn")
+                            .primary()
+                            .small()
+                            .icon(IconName::ArrowDown)
+                            .loading(installing)
+                            .label(format!("Whisper'ı kur ({model_size})"))
+                            .on_click(cx.listener(|this, _, _, cx| this.install_whisper(cx))),
+                    )
+                    .when_some(installing.then(|| state.tool_note.clone()).flatten(), |this, note| {
+                        this.child(div().text_xs().text_color(muted_foreground).child(note))
+                    }),
+            )
         })
         .into_any_element()
 }

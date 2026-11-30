@@ -1,4 +1,4 @@
-# ForkDownloader — Piyasa Karşılaştırması ve Yol Haritası (v0.2.1)
+# ForkDownloader — Piyasa Karşılaştırması ve Yol Haritası (v0.3.0)
 
 Bu doküman; Windows ekosistemindeki başlıca açık kaynak `yt-dlp` arayüzlerini, ticari video indiricileri, çok amaçlı indirme yöneticilerini, self-hosted YouTube arşivleyicilerini ve macOS UX referansını **ForkDownloader** ile karşılaştırır; tamamlanan yetenekleri ve kalan kalemleri özetler.
 
@@ -33,7 +33,7 @@ Bu doküman; Windows ekosistemindeki başlıca açık kaynak `yt-dlp` arayüzler
 | **Pinchflat** | Self-Hosted Arşiv | Elixir / Phoenix (`yt-dlp`) | Açık Kaynak | `cookies.txt` | Standart `yt-dlp` | Var (SB + özel kural) | Çok Güçlü (Cron + NFO) | Web UI | Sunucu (Docker) | Plex/Jellyfin `.nfo` üretimi, kural motoru | Masaüstü Windows uygulaması değil |
 | **TubeArchivist** | Self-Hosted Medya Sunucusu | Python / Django / ES (`yt-dlp`) | Açık Kaynak | Çerez içe aktarma | Standart `yt-dlp` | Var (SponsorBlock) | Çok Güçlü (Tam kütüphane) | Tarayıcı eklentisi | Yüksek (Docker + ES) | YouTube için tam self-hosted Netflix deneyimi | Kurulumu ağır (Docker + Elasticsearch + Redis) |
 | **Downie** | macOS UX Referansı | Swift / Native (`yt-dlp` + özel) | Ticari (macOS) | Dahili tarayıcı | Çoklu parça | Var (Post-process) | Kısıtlı | Sürükle-bırak + Safari/Chrome ekl. | Düşük (Native) | Sıfır sürtünmeli UX ve tarayıcı entegrasyonu | Yalnızca macOS, Windows'ta yok |
-| **ForkDownloader (v0.2.1 · Güncel)** | **Native Windows `yt-dlp` Hub** | **Saf Rust / GPUI (`gpui-kit 0.11`)** | **Açık Kaynak** | **WebView2 `CookieManager` + PO Token (Sağlık/Eklenti Kurulumu)** | **`aria2c` (`-x 16`) + GPU FFmpeg (yalnızca birleştirmede) + Proxy/Hız Limiti** | **Thumbnail Kartı + Dual-thumb Slider + SponsorBlock** | **SQLite Watchlist + `.nfo` + FTS5 Yorum/Açıklama Arşivi** | **MV3 Tarayıcı Eklentisi + IPC + Pano/Smart Mode + Keşfet** | **Çok Düşük (Native)** | **Basit/Gelişmiş mod: tek ekranda kalite seç-indir veya tüm `yt-dlp` gücü; WebView2 Auth + MV3 Eklenti + FTS5/.nfo** | **Kurulum paketi yok; pencere kapanınca tepsiye küçülmüyor; bildirimler "Windows PowerShell" adıyla görünüyor** |
+| **ForkDownloader (v0.3.0 · Güncel)** | **Native Windows `yt-dlp` Hub** | **Saf Rust / GPUI (`gpui-kit 0.11`)** | **Açık Kaynak** | **WebView2 `CookieManager` + PO Token (yerel sunucu tek tıkla kur/başlat)** | **`aria2c` (`-x 16`) + GPU FFmpeg (yalnızca birleştirmede) + Proxy/Hız Limiti** | **Storyboard kare şeritli kırpma + SponsorBlock** | **SQLite Watchlist + `.nfo` + FTS5 Yorum/Açıklama Arşivi** | **MV3 Tarayıcı Eklentisi + IPC + Pano/Smart Mode + Keşfet** | **Çok Düşük (Native)** | **Basit/Gelişmiş mod: tek ekranda kalite seç-indir veya tüm `yt-dlp` gücü; WebView2 Auth + MV3 Eklenti + FTS5/.nfo** | **Kod imzası yok (SmartScreen uyarısı); winget/mağaza dağıtımı yok** |
 
 ---
 
@@ -46,7 +46,7 @@ flowchart LR
     F6 --> F7["Faz 7: Canlı Yayın, Ağ/Proxy & PO Token ✅"]
     F7 --> F8["Faz 8: .nfo, FTS5 Arşiv & Explore ✅"]
     F8 --> F9["v0.2.1: Basit/Gelişmiş Mod, Tema & Hata Düzeltmeleri ✅"]
-    F9 --> F10["v0.3: Arka Plan/Tepsi, Paketleme & Dağıtım ⏳"]
+    F9 --> F10["v0.3: Tepsi, Tek Örnek, İkon, PO Sunucusu, Storyboard, Whisper, Release ✅"]
 ```
 
 ### Tamamlanan Fazlar (v0.1 → v0.2)
@@ -78,33 +78,27 @@ flowchart LR
   - GPU `--postprocessor-args` yalnızca `Merger`'a uygulanıyor. Önceden MP3 çıkarma ve kapak gömmeyi bozabiliyordu.
   - Gezgin `/select` boşluklu yollarda düzeltildi. `bin/` exe'nin üst klasörlerinde de aranıyor. Varsayılan klasör `Downloads\ForkDownloader`.
   - Kuyruk: duraklatılmış/geri yüklenmiş görev iptali, zamanlayıcıda bekleyen görevin duraklatılması, çift "Devam et" ve üst üste binen hata kartları düzeltildi.
+- [x] **v0.3.0 — Arka plan, dağıtım ve araç entegrasyonu:**
+  - **Tepsi:** X butonu pencereyi gizler, uygulama tepside çalışmaya devam eder (Ayarlar → Genel'den kapatılabilir). Tepsi ikonuna sol tık veya "Göster" pencereyi geri getirir; "Çıkış" tamamen kapatır.
+  - **Tek örnek:** İkinci açılış yeni süreç başlatmaz; çalışan pencereyi (gizliyse bile) öne getirir.
+  - **Bildirimler:** GPUI `set_app_identity` + `HKCU\Software\Classes\AppUserModelId\ForkDownloader.App` (ad + ikon) kaydı. Bildirimler artık "ForkDownloader" adı ve ikonuyla görünür; `notify-rust` kaldırıldı.
+  - **İkon:** Çatal + indirme oku ikonu (`scripts/make_icon.py`). exe kaynağına (kimlik 1), pencereye, tepsiye, kenar çubuğuna ve MSI kısayoluna gömülü.
+  - **PO Token arayüzü:** `bgutil-ytdlp-pot-provider-rs` sunucusunu tek tıkla indir/başlat/durdur, açılışta otomatik başlat, eklenti durumu ve adres kontrolü. Sunucu bir Windows job object'e bağlı; uygulama çökse bile birlikte kapanır.
+  - **Storyboard:** Analiz edilen videonun YouTube storyboard sprite'ları indirilip karelere bölünür. Kırpma kartında 12 karelik şerit ve başlangıç/bitiş önizlemesi gösterilir.
+  - **Whisper:** `whisper.cpp` (`whisper-cli.exe`) + ggml modeli (tiny/base/small/medium) Ayarlar'dan tek tıkla kurulur. Dil (otomatik/TR/EN) ve çıktı (.srt/.txt) seçilir; FFmpeg ile 16 kHz WAV'a çevirip transkript üretir.
+  - **İzleme listesi:** Kaynak başına tarama aralığı (30 dk – 24 sa) kullanılıyor; dakikada bir aralığı dolanlar taranıyor. Zaman penceresine uyuluyor. Hatalı kaynak diğerlerini durdurmuyor. Kuyruğa alınan videolar "görüldü" tablosuna yazılıyor (indirme sürerken/başarısızken tekrar kuyruğa alınmıyor). Eklerken mevcut videoları atlama varsayılan.
+  - **Kuyruk:** Eşzamanlı limit, semafor yeniden oluşturulmadan yerinde değişiyor. yt-dlp süreçleri de job object'e bağlı.
+  - **Kırpma:** Aralık yalnızca analiz edilen videoya uygulanıyor; önceden başka URL'lerin ilk 5 dakikasını kesebiliyordu.
+  - **Dağıtım:** `v*` etiketiyle GitHub Actions; `exe`, taşınabilir `zip` ve kullanıcı başına (yönetici izni istemeyen) `msi` üretip Release'e yükler. Araçlar `%LOCALAPPDATA%\ForkDownloader\bin` altına iner ve ilk açılışta yt-dlp yoksa otomatik indirilir.
 
 ---
 
 ## 3. Kalanlar
 
-Faz 1–8 ve v0.2.1 kalemleri kodlandı. 36 birim testi geçiyor. Gözden geçirmede aşağıdaki eksikler bulundu (öncelik sırasıyla).
+v0.3.0 ile önceki listedeki öncelikli, izleme listesi/kuyruk ve dağıtım kalemleri kapandı. 43 birim testi geçiyor.
 
-### 3.1 Öncelikli (kullanıcıyı doğrudan etkileyen)
-
-- [ ] **Tepsiye küçültme / arka planda çalışma:** Pencerenin X butonu uygulamayı tamamen kapatıyor. Bu yüzden tepsi menüsü, İzleme Listesi'nin 15 dakikalık taraması, eklenti/IPC köprüsü ve zamanlayıcı pencere kapanınca duruyor. Tepsideki "Göster" küçültülmüş pencereyi de geri getirmiyor (yalnızca `cx.activate`).
-- [ ] **Tek örnek (single-instance) kilidi:** İkinci açılış yeni bir süreç başlatıyor. IPC portu (48921) çakışıyor ve iki örnek aynı SQLite ayarlarını üzerine yazıyor. İkinci açılış mevcut pencereyi öne getirmeli.
-- [ ] **Bildirim kimliği (AUMID):** `notify-rust`'a `app_id` verilmediği için Windows bildirimleri "Windows PowerShell" adıyla görünüyor. Kurulum paketinin Başlat menüsü kısayolu + AUMID kaydı ile birlikte çözülmeli.
-- [ ] **Uygulama ikonu:** exe'ye gömülü `.ico` (ve `build.rs`/kaynak dosyası) yok. Görev çubuğunda ve Gezgin'de varsayılan ikon görünüyor.
-
-### 3.2 İzleme Listesi & Kuyruk
-
-- [ ] Kaynak başına `interval_minutes` saklanıyor ama kullanılmıyor; tarama sabit 15 dakikada bir.
-- [ ] Arka plan taramasında bulunan videolar zamanlayıcı penceresine bakmadan hemen başlatılıyor.
-- [ ] Tek bir kaynağın hatası (`?`) tüm taramayı durduruyor; hatalı kaynak atlanıp diğerleri taranmalı.
-- [ ] Kaynak başına yalnızca son 10 video kontrol ediliyor; ilk eklemede geçmiş videoları "arşivlendi" sayma seçeneği yok.
-- [ ] Eşzamanlı indirme limiti değişince yeni bir semafor oluşturuluyor. Sırada bekleyen görevler eski limitle kalıyor, toplam eşzamanlılık kısa süre limiti aşabiliyor.
-
-### 3.3 Dağıtım & Cila
-
-- [ ] **Windows Kurulum & Paketleme:** WiX/MSI yükleyici, taşınabilir ZIP release pipeline'ı ve `winget` manifesti.
-- [ ] **Tarayıcı Eklentisi Mağaza Yayını & Native Messaging:** `extension/` paketinin Chrome Web Store / Edge Add-ons / Firefox AMO için paketlenip imzalanması; istenirse portless Native Messaging host kaydı.
-- [ ] **Dahili `bgutil` Sunucu Başlatıcı UI:** `ManagedPotServer` altyapısının Ayarlar kartında yerel sunucu ikilisini tek tıkla başlat/durdur düğmesiyle sunulması.
-- [ ] **Video Kareli (Storyboard) Timeline Scrubber:** Analiz sırasında `storyboard` kare şeridini indirip Dual-thumb slider üzerinde görsel zaman önizlemesi sunmak.
-- [ ] **Whisper ikilisi:** `faster-whisper-xxl.exe` paketlenmiyor ve araç indirici tarafından indirilmiyor. Ayarlar'da yol seçici yok, yalnızca PATH'te aranıyor.
-- [ ] **Gerçek `yt-dlp` / WebView2 Etkileşimli Smoke Testleri:** Harici `bin/yt-dlp.exe` ile canlı YouTube akışı, Edge WebView2 penceresi ve tarayıcı eklentisi uçtan uca manuel/otomasyon doğrulaması.
+- [ ] **Uçtan uca test (kullanıcıda):** Canlı YouTube indirmesi, storyboard kareleri, Whisper kurulumu + transkript, PO sunucusu indirme/başlatma, WebView2 girişi, tarayıcı eklentisi ve MSI kurulumu/kaldırma.
+- [ ] **Kod imzalama:** exe ve MSI imzasız; Windows SmartScreen ilk çalıştırmada uyarı gösterir.
+- [ ] **winget manifesti:** İlk release yayınlandıktan sonra eklenebilir.
+- [ ] **Tarayıcı eklentisi mağaza yayını:** Chrome Web Store / Edge Add-ons paketleme ve imzalama.
+- [ ] **Whisper GPU:** Şu an CPU sürümü (`whisper-bin-x64.zip`); CUDA sürümü ~700 MB olduğundan seçenek olarak eklenebilir.

@@ -134,6 +134,8 @@ pub struct MediaMetadata {
     pub description: Option<String>,
     #[serde(default)]
     pub subtitle_langs: Vec<String>,
+    #[serde(default)]
+    pub storyboard: Option<crate::engine::storyboard::Storyboard>,
 }
 
 /// Tek bir akış / format seçeneği.
@@ -465,6 +467,10 @@ pub fn parse_metadata_json(raw: &str, source_url: &str) -> Result<MediaMetadata>
         formats,
         description,
         subtitle_langs: sub_langs.into_iter().take(24).collect(),
+        storyboard: val
+            .get("formats")
+            .and_then(Value::as_array)
+            .and_then(|f| crate::engine::storyboard::pick_storyboard(f)),
     })
 }
 

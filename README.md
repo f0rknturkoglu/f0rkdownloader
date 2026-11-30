@@ -33,8 +33,19 @@ Electron veya Node.js çalışma zamanı olmadan doğrudan yerli Windows arayüz
 - **SQLite Arşivi, Watchlist, `.nfo` & Yerel Yapay Zeka:**
   - Kanal/playlist izleme listesi (arka plan taraması ve `--download-archive` mantığıyla mükerrer indirmeyi engelleme).
   - `downloads_fts` (`FTS5`) ile başlık, kanal, video açıklaması ve `.info.json` yorumlarında anlık tam metin arama.
-  - Plex / Jellyfin / Kodi uyumlu `.nfo` yan dosya üreticisi ve opsiyonel yerel `faster-whisper` (`.srt` / `.txt`) transkript kancası.
-  - Windows sistem tepsisi ve yerel masaüstü bildirimleri.
+  - Plex / Jellyfin / Kodi uyumlu `.nfo` yan dosya üreticisi ve tek tıkla kurulan yerel `whisper.cpp` (`.srt` / `.txt`) transkripti.
+  - Kapatınca tepside çalışmaya devam eden, tek örnekli uygulama ve "ForkDownloader" adıyla görünen masaüstü bildirimleri.
+
+---
+
+## Kurulum
+
+[GitHub Releases](https://github.com/f0rknturkoglu/f0rkdownloader/releases) sayfasından:
+
+- **`ForkDownloader-<sürüm>-x64.msi`**: Önerilen. Yönetici izni istemez, Başlat menüsüne kısayol ekler.
+- **`ForkDownloader-<sürüm>-x64-portable.zip`** veya **`.exe`**: Kurulumsuz kullanım.
+
+İlk açılışta `yt-dlp`, `ffmpeg` ve `aria2c` otomatik olarak `%LOCALAPPDATA%\ForkDownloader\bin` klasörüne indirilir. Uygulama imzasız olduğundan Windows SmartScreen uyarı verebilir ("Ek bilgi → Yine de çalıştır").
 
 ---
 
@@ -53,11 +64,13 @@ forkdownloader/
 │   │   ├── queue.rs            # Tokio paralel indirme kuyruğu yöneticisi
 │   │   ├── ffmpeg.rs           # NVIDIA/AMD/Intel GPU kodlayıcı algılama
 │   │   ├── updater.rs          # bin/ araç indiricisi ve yt-dlp kendini güncelleme
-│   │   ├── potoken.rs          # bgutil PO Token sağlık kontrolü, eklenti kurulumu ve zamanlayıcı
+│   │   ├── potoken.rs          # PO Token yerel sunucusu, sağlık kontrolü, eklenti kurulumu, zamanlayıcı
+│   │   ├── storyboard.rs       # YouTube storyboard karelerini indirip bölme
 │   │   ├── nfo.rs              # Plex / Jellyfin / Kodi .nfo üreticisi
-│   │   └── whisper.rs          # Opsiyonel faster-whisper transkript kancası
+│   │   └── whisper.rs          # whisper.cpp kurulumu ve transkript üretimi
 │   ├── system/
-│   │   ├── mod.rs              # Sistem tepsisi ve Windows bildirimleri
+│   │   ├── mod.rs              # Sistem tepsisi ve gömülü ikonlar
+│   │   ├── win.rs              # Tek örnek kilidi, tepsiye gizleme, bildirim kimliği, job object
 │   │   └── ipc.rs              # Tarayıcı eklentisi için token korumalı loopback HTTP IPC sunucusu
 │   └── ui/
 │       ├── app_shell.rs        # Ana kabuk, pano izleyici, sürükle-bırak ve zamanlayıcı döngüsü
@@ -66,6 +79,9 @@ forkdownloader/
 │       ├── watchlist_view.rs   # Kanal/playlist takip ekranı
 │       ├── history_view.rs     # FTS5 aramalı indirme geçmişi
 │       └── settings_view.rs    # Araçlar, GPU, WebView2, IPC köprüsü, ağ/proxy, PO Token, .nfo
+├── assets/                     # Uygulama ikonu (scripts/make_icon.py ile üretilir)
+├── installer/main.wxs          # WiX v5 MSI tanımı
+├── .github/workflows/release.yml  # Etiketle exe/zip/msi derleyip Release'e yükler
 ├── extension/                  # Chrome / Edge Manifest V3 tarayıcı eklentisi
 └── docs/
     └── COMPARISON_AND_ROADMAP.md
@@ -95,7 +111,16 @@ cargo build --release
 .\target\release\forkdownloader.exe
 ```
 
-İlk açılışta **Ayarlar > Harici Araçlar (`bin/` Klasörü)** bölümündeki **Eksik Araçları İndir** düğmesiyle `yt-dlp.exe`, `ffmpeg.exe` ve `aria2c.exe` otomatik olarak indirilebilir.
+İlk açılışta `yt-dlp.exe` bulunamazsa `yt-dlp.exe`, `ffmpeg.exe` ve `aria2c.exe` otomatik indirilir (**Ayarlar > Araçlar** üzerinden de yapılabilir).
+
+### Release Yayınlama
+
+`Cargo.toml` sürümünü artırıp aynı sürümle etiket gönderin; GitHub Actions exe, zip ve msi dosyalarını Release'e yükler:
+
+```powershell
+git tag v0.3.0
+git push origin v0.3.0
+```
 
 ### Tarayıcı Eklentisi Kurulumu
 1. Chrome veya Edge'de `chrome://extensions` / `edge://extensions` adresini açıp **Geliştirici modu**nu etkinleştirin.

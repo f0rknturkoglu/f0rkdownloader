@@ -1,4 +1,5 @@
 use crate::engine::queue::{format_bytes, format_duration};
+use crate::engine::storyboard;
 use crate::engine::ytdlp::{CodecPreference, QualityPreset, SponsorBlockConfig};
 use crate::ui::app_shell::AppShell;
 use crate::ui::{card_title, page_header, status_pill, surface_card};
@@ -33,6 +34,9 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
     if let Some(card) = render_analyzed_card(shell, cx) {
         page = page.child(card);
     }
+    if let Some(card) = render_trimmer_card(shell, cx) {
+        page = page.child(card);
+    }
 
     page.child(
         div()
@@ -41,16 +45,14 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
             .gap_4()
             .items_start()
             .child(render_format_card(shell, cx))
-            .child(render_options_card(shell, cx)),
-    )
-    .child(
-        div()
-            .h_flex()
-            .w_full()
-            .gap_4()
-            .items_start()
-            .child(render_trimmer_card(shell, cx))
-            .child(render_sponsorblock_card(shell, cx)),
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .gap_4()
+                    .child(render_options_card(shell, cx))
+                    .child(render_sponsorblock_card(shell, cx)),
+            ),
     )
 }
 
@@ -539,14 +541,22 @@ fn render_options_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
         .into_any_element()
 }
 
-fn render_trimmer_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+/// Kısmi indirme kartı: yalnızca analiz edilmiş tekil video için gösterilir.
+/// Storyboard varsa kaydırıcının üstünde kare şeridi, altında başlangıç/bitiş önizlemesi çizilir.
+fn render_trimmer_card(shell: &AppShell, cx: &mut Context<AppShell>) -> Option<AnyElement> {
     let state = &shell.state;
-    let (muted_foreground, secondary, secondary_foreground) = {
+    let meta = state.analyzed_media.as_ref()?;
+    if meta.is_playlist || meta.duration_seconds.unwrap_or(0) == 0 {
+        return None;
+    }
+    let (muted_foreground, secondary, secondary_foreground, border, background) = {
         let theme = cx.theme();
         (
             theme.muted_foreground,
             theme.secondary,
             theme.secondary_foreground,
+            theme.border,
+            theme.background,
         )
     };
 
@@ -557,36 +567,109 @@ fn render_trimmer_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
             this.set_trim_enabled(*checked, cx);
         }));
 
-    let trim_start_str = format_duration(state.trim_start_sec);
-    let trim_end_val = state.trim_end_sec.unwrap_or(state.trim_duration_sec);
-    let trim_end_str = format_duration(trim_end_val);
+    let start_sec = state.trim_start_sec;
+    let end_sec = state.trim_end_sec.unwrap_or(state.trim_duration_sec);
+    let total = state.trim_duration_sec as f64;
+    let frames = &state.storyboard_frames;
 
-    surface_card(cx)
-        .flex_1()
-        .child(
+    let thumb = |path: Option<std::path::PathBuf>, w: f32, h: f32| {
+        let frame = div()
+            .flex_shrink_0()
+            .w(px(w))
+            .h(px(h))
+            .rounded_sm()
+            .overflow_hidden()
+            .border_1()
+            .border_color(border)
+            .bg(background);
+        match path {
+            Some(p) => frame.child(img(p).size_full().object_fit(ObjectFit::Cover)),
+            None => frame,
+        }
+    };
+
+    let mut card = surface_card(cx).child(
+        div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .child(trim_switch)
+            .child(status_pill(
+                format!(
+                    "{} → {}  ·  {}",
+                    format_duration(start_sec),
+                    format_duration(end_sec),
+                    format_duration(end_sec.saturating_sub(start_sec))
+                ),
+                secondary,
+                secondary_foreground,
+            )),
+    );
+
+    if !state.trim_enabled {
+        return Some(card.into_any_element());
+    }
+
+    // Kare şeridi
+    let strip = storyboard::filmstrip(frames, total, 12);
+    if !strip.is_empty() {
+        card = card.child(
+            div().h_flex().w_full().gap_1().children(strip.into_iter().map(|f| {
+                div()
+                    .flex_1()
+                    .h(px(48.))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .bg(background)
+                    .child(img(f.path.clone()).size_full().object_fit(ObjectFit::Cover))
+            })),
+        );
+    } else if state.storyboard_loading {
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(muted_foreground)
+                .child("Önizleme kareleri yükleniyor..."),
+        );
+    }
+
+    card = card.child(Slider::new(&shell.trim_slider));
+
+    // Başlangıç / bitiş önizlemesi
+    if !frames.is_empty() {
+        let at = |sec: u64| storyboard::frame_at(frames, sec as f64).map(|f| f.path.clone());
+        let preview = |label: &'static str, sec: u64| {
             div()
                 .h_flex()
                 .items_center()
+                .gap_2()
+                .child(thumb(at(sec), 128., 72.))
+                .child(
+                    div()
+                        .v_flex()
+                        .text_xs()
+                        .text_color(muted_foreground)
+                        .child(label)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(secondary_foreground)
+                                .child(format_duration(sec)),
+                        ),
+                )
+        };
+        card = card.child(
+            div()
+                .h_flex()
+                .w_full()
                 .justify_between()
-                .child(trim_switch)
-                .child(status_pill(
-                    format!("{trim_start_str} → {trim_end_str}"),
-                    secondary,
-                    secondary_foreground,
-                )),
-        )
-        .when(state.trim_enabled, |this| {
-            this.child(Slider::new(&shell.trim_slider)).child(
-                div()
-                    .text_xs()
-                    .text_color(muted_foreground)
-                    .child(format!(
-                        "Toplam süre: {}",
-                        format_duration(state.trim_duration_sec)
-                    )),
-            )
-        })
-        .into_any_element()
+                .child(preview("Başlangıç", start_sec))
+                .child(preview("Bitiş", end_sec)),
+        );
+    }
+
+    Some(card.into_any_element())
 }
 
 fn render_sponsorblock_card(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {

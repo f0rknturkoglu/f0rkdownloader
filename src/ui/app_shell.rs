@@ -5,7 +5,8 @@ use crate::auth::webview_login::{
 use crate::db::sqlite::Database;
 use crate::engine::ffmpeg::{GpuEncoder, detect_gpu_encoder};
 use crate::engine::potoken::{
-    check_pot_server_health, download_and_install_pot_plugin, ytdlp_plugins_dir,
+    ManagedPotServer, check_pot_server_health, download_and_install_pot_plugin,
+    port_from_base_url, pot_server_path, ytdlp_plugins_dir,
 };
 use crate::engine::updater::{ReleaseChannel, download_missing_binaries, self_update_ytdlp};
 use crate::engine::whisper::TranscriptFormat;
@@ -13,7 +14,7 @@ use crate::engine::ytdlp::{
     CodecPreference, DEFAULT_FILENAME_TEMPLATE, QualityPreset, download_thumbnail_to_cache,
     fetch_metadata, fetch_playlist_entries, is_youtube_url, parse_batch_urls,
 };
-use crate::state::{AppEvent, AppState, NavRoute, ToastLevel, WatchlistScanResult};
+use crate::state::{AppEvent, AppState, NavRoute, ToastLevel, ToolKind, WatchlistScanResult};
 use crate::system::ipc::{IpcServerHandle, generate_ipc_token, start_ipc_server};
 use crate::system::{TrayCommand, TrayController, open_in_explorer};
 use crate::ui::{
@@ -34,8 +35,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, ExternalPaths, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window,
-    div, px,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription,
+    SystemNotification, Window, div, px,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -56,6 +57,12 @@ pub struct AppShell {
     pub trim_slider: Entity<SliderState>,
     pub queue_scroll_handle: VirtualListScrollHandle,
     _tray: Option<TrayController>,
+    /// Ana pencerenin Win32 tanıtıcısı (tepsiye gizleme / geri getirme).
+    hwnd: Option<isize>,
+    /// Uygulamanın başlattığı yerel PO Token sunucusu.
+    pub pot_server: Option<ManagedPotServer>,
+    notification_seq: u64,
+    tray_hint_shown: bool,
     _ipc_handle: Arc<Mutex<Option<IpcServerHandle>>>,
     _trim_sub: Subscription,
     _subscriptions: Vec<Subscription>,
@@ -208,6 +215,15 @@ impl AppShell {
 
         let tray = TrayController::start(state.event_tx.clone());
         let ipc_handle = Arc::new(Mutex::new(None));
+        let hwnd = crate::system::win::window_hwnd(window);
+
+        // X: tepsi varsa ve ayar açıksa pencereyi gizle; uygulama arka planda çalışmaya devam eder.
+        let weak_for_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            weak_for_close
+                .update(cx, |shell, cx| shell.on_close_requested(cx))
+                .unwrap_or(true)
+        });
 
         if state.ipc_enabled {
             spawn_ipc_listener(&state, Arc::clone(&ipc_handle));
@@ -282,6 +298,17 @@ impl AppShell {
                                 if shell.state.expire_toast() {
                                     changed = true;
                                 }
+                                if let Some(server) = shell.pot_server.as_mut()
+                                    && !server.is_running()
+                                {
+                                    shell.pot_server = None;
+                                    shell.state.push_toast(
+                                        ToastLevel::Warning,
+                                        "PO Token sunucusu durdu.",
+                                        None,
+                                    );
+                                    changed = true;
+                                }
                                 if changed {
                                     cx.notify();
                                 }
@@ -320,36 +347,41 @@ impl AppShell {
             });
         }
 
-        // Watchlist arka plan zamanlayıcısı (15 dakikada bir etkin kanalları kontrol eder)
+        // İzleme listesi zamanlayıcısı: dakikada bir, aralığı dolan kaynakları tarar.
         if let Some(db) = state.db.clone() {
             let ytdlp_path = state.binary_paths.ytdlp.clone();
             let cookies_path = state.cookies_path.clone();
             let tx = state.event_tx.clone();
             state.tokio_handle.spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
+                let mut ticker = tokio::time::interval(Duration::from_secs(60));
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    if ytdlp_path.is_file() {
-                        let res = scan_watchlist_entries(
-                            db.clone(),
-                            ytdlp_path.clone(),
-                            cookies_path.clone(),
-                        )
-                        .await
-                        .map_err(|e| e.to_string());
-                        if let Ok(ref batches) = res
-                            && batches.iter().all(|b| b.new_entries.is_empty())
-                        {
-                            continue;
-                        }
-                        let _ = tx.send(AppEvent::WatchlistScanFinished(res));
+                    if !ytdlp_path.is_file() {
+                        continue;
                     }
+                    let res = scan_watchlist_entries(
+                        db.clone(),
+                        ytdlp_path.clone(),
+                        cookies_path.clone(),
+                        true,
+                    )
+                    .await
+                    .map_err(|e| e.to_string());
+                    if let Ok(ref batches) = res
+                        && batches.is_empty()
+                    {
+                        continue;
+                    }
+                    let _ = tx.send(AppEvent::WatchlistScanFinished {
+                        result: res,
+                        manual: false,
+                    });
                 }
             });
         }
 
-        Self {
+        let mut shell = Self {
             state,
             url_input,
             watchlist_url_input,
@@ -364,6 +396,10 @@ impl AppShell {
             trim_slider,
             queue_scroll_handle: VirtualListScrollHandle::new(),
             _tray: tray,
+            hwnd,
+            pot_server: None,
+            notification_seq: 0,
+            tray_hint_shown: false,
             _ipc_handle: ipc_handle,
             _trim_sub: trim_sub,
             _subscriptions: vec![
@@ -378,19 +414,91 @@ impl AppShell {
                 sched_end_sub,
                 pot_url_sub,
             ],
+        };
+
+        // PO Token etkin ve yerel sunucu kuruluysa açılışta başlat.
+        if shell.state.po_token_config.enabled
+            && shell.state.pot_server_autostart
+            && pot_server_path(&shell.state.binary_paths.bin_dir).is_file()
+        {
+            shell.start_pot_server_inner();
         }
+        // İlk açılış (ör. release'ten kurulum): yt-dlp yoksa eksik araçları kendiliğinden indir.
+        if !shell.state.binary_status.yt_dlp_found {
+            shell.download_missing_binaries(cx);
+        }
+        shell
+    }
+
+    /// Pencere kapatma isteği: `true` dönerse pencere (ve uygulama) kapanır.
+    fn on_close_requested(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(hwnd), true, true) = (self.hwnd, self._tray.is_some(), self.state.close_to_tray)
+        else {
+            self.pot_server = None;
+            return true;
+        };
+        crate::system::win::hide_window(hwnd);
+        if !self.tray_hint_shown {
+            self.tray_hint_shown = true;
+            self.state.notify(
+                "ForkDownloader arka planda çalışıyor",
+                "Tepsi simgesinden geri açabilir veya çıkabilirsiniz.",
+            );
+            self.flush_notifications(cx);
+        }
+        false
+    }
+
+    fn show_main_window(&mut self) {
+        if let Some(hwnd) = self.hwnd {
+            crate::system::win::show_window(hwnd);
+        }
+    }
+
+    /// Sıradaki sistem bildirimlerini ana iş parçacığında gösterir.
+    fn flush_notifications(&mut self, cx: &mut Context<Self>) {
+        for (title, body) in std::mem::take(&mut self.state.pending_notifications) {
+            self.notification_seq += 1;
+            cx.show_system_notification(SystemNotification {
+                tag: format!("forkdl-{}", self.notification_seq).into(),
+                title: title.into(),
+                body: body.into(),
+                actions: Vec::new(),
+            });
+        }
+    }
+
+    pub fn quit_app(&mut self, cx: &mut Context<Self>) {
+        // Sunucu ve indirmeler job object sayesinde de sonlanır; yine de düzgünce durdur.
+        self.pot_server = None;
+        cx.quit();
     }
 
     fn handle_background_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
         if let AppEvent::TrayAction(cmd) = &event {
             match cmd {
-                TrayCommand::ShowWindow => cx.activate(true),
-                TrayCommand::OpenQueue => cx.activate(true),
+                TrayCommand::ShowWindow | TrayCommand::OpenQueue => self.show_main_window(),
                 TrayCommand::Quit => {
-                    cx.quit();
+                    self.quit_app(cx);
                     return;
                 }
             }
+        }
+
+        // Analiz edilen videonun storyboard karelerini arka planda hazırla (Gelişmiş Mod).
+        if let AppEvent::MetadataLoaded(meta) = &event
+            && !meta.is_playlist
+            && let Some(sb) = meta.storyboard.clone()
+        {
+            let video_id = meta.id.clone();
+            let cache_dir = self.state.thumbnail_cache_dir.clone();
+            let tx = self.state.event_tx.clone();
+            self.state.tokio_handle.spawn(async move {
+                let result = crate::engine::storyboard::build_frames(&sb, &video_id, &cache_dir)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(AppEvent::StoryboardReady { video_id, result });
+            });
         }
 
         if let AppEvent::MetadataLoaded(meta) = &event
@@ -428,6 +536,9 @@ impl AppShell {
 
         if self.state.apply_event(event) {
             cx.notify();
+        }
+        if !self.state.pending_notifications.is_empty() {
+            self.flush_notifications(cx);
         }
     }
 
@@ -829,7 +940,7 @@ impl AppShell {
             cx.notify();
             return;
         }
-        let Some(db) = &self.state.db else {
+        let Some(db) = self.state.db.clone() else {
             self.state.push_toast(
                 ToastLevel::Error,
                 "SQLite veritabanı kullanılamıyor.",
@@ -840,19 +951,73 @@ impl AppShell {
         };
 
         let display_name = derive_watchlist_name(&url);
-        if let Err(err) = db.add_watchlist_entry(&url, &display_name, 15) {
+        if let Err(err) = db.add_watchlist_entry(&url, &display_name, 60) {
             self.state.push_toast(
                 ToastLevel::Error,
                 format!("İzleme listesine eklenemedi: {err}"),
                 None,
             );
-        } else {
+            cx.notify();
+            return;
+        }
+        self.state.reload_watchlist();
+        let entry_id = self
+            .state
+            .watchlist
+            .iter()
+            .find(|w| w.url == url)
+            .map(|w| w.id);
+
+        // Varsayılan: kanaldaki mevcut videolar "görüldü" sayılır, yalnızca bundan sonra
+        // yüklenenler indirilir. Seçenek açıksa ilk tarama mevcut videoları da kuyruğa alır.
+        if let Some(id) = entry_id
+            && !self.state.watchlist_include_existing
+            && self.state.binary_status.yt_dlp_found
+        {
+            let db = db.clone();
+            let ytdlp = self.state.binary_paths.ytdlp.clone();
+            let cookies = self
+                .state
+                .cookies_path
+                .is_file()
+                .then(|| self.state.cookies_path.clone());
+            let source_url = url.clone();
+            let tx = self.state.event_tx.clone();
+            self.state.tokio_handle.spawn(async move {
+                if let Ok(entries) =
+                    fetch_playlist_entries(&ytdlp, &source_url, cookies.as_deref(), 50).await
+                {
+                    let ids: Vec<String> = entries.into_iter().map(|e| e.video_id).collect();
+                    let _ = db.mark_videos_seen(&ids);
+                }
+                let _ = db.update_watchlist_checked(id, 0);
+                let _ = tx.send(AppEvent::WatchlistChanged);
+            });
+        }
+        self.state.push_toast(
+            ToastLevel::Success,
+            format!("Takibe alındı: {display_name}"),
+            None,
+        );
+        cx.notify();
+    }
+
+    pub fn set_watchlist_include_existing(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.watchlist_include_existing = enabled;
+        cx.notify();
+    }
+
+    /// Kaynak tarama aralığını sıradaki seçeneğe geçirir (30 dk → 1 sa → 3 sa → 6 sa → 24 sa).
+    pub fn cycle_watchlist_interval(&mut self, id: i64, current: u32, cx: &mut Context<Self>) {
+        const STEPS: [u32; 5] = [30, 60, 180, 360, 1440];
+        let next = STEPS
+            .iter()
+            .copied()
+            .find(|m| *m > current)
+            .unwrap_or(STEPS[0]);
+        if let Some(db) = &self.state.db {
+            let _ = db.update_watchlist_interval(id, next);
             self.state.reload_watchlist();
-            self.state.push_toast(
-                ToastLevel::Success,
-                format!("İzleme listesine eklendi: {display_name}"),
-                None,
-            );
         }
         cx.notify();
     }
@@ -897,10 +1062,13 @@ impl AppShell {
         let cookies_path = self.state.cookies_path.clone();
         let tx = self.state.event_tx.clone();
         self.state.tokio_handle.spawn(async move {
-            let res = scan_watchlist_entries(db, ytdlp_path, cookies_path)
+            let res = scan_watchlist_entries(db, ytdlp_path, cookies_path, false)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(AppEvent::WatchlistScanFinished(res));
+            let _ = tx.send(AppEvent::WatchlistScanFinished {
+                result: res,
+                manual: true,
+            });
         });
     }
 
@@ -940,9 +1108,126 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn set_whisper_model(&mut self, model: &'static str, cx: &mut Context<Self>) {
+        self.state.whisper_config.model = model.to_string();
+        self.state.persist_settings();
+        cx.notify();
+    }
+
+    pub fn set_whisper_language(&mut self, lang: &'static str, cx: &mut Context<Self>) {
+        self.state.whisper_config.language = lang.to_string();
+        self.state.persist_settings();
+        cx.notify();
+    }
+
+    /// whisper.cpp ikilisini ve seçili modeli arka planda indirir.
+    pub fn install_whisper(&mut self, cx: &mut Context<Self>) {
+        if self.state.installing_tool.is_some() {
+            return;
+        }
+        self.state.installing_tool = Some(ToolKind::Whisper);
+        self.state.tool_note = Some("Hazırlanıyor...".to_string());
+        cx.notify();
+
+        let bin_dir = self.state.binary_paths.bin_dir.clone();
+        let config = self.state.whisper_config.clone();
+        let tx = self.state.event_tx.clone();
+        self.state.tokio_handle.spawn(async move {
+            let progress_tx = tx.clone();
+            let result = crate::engine::whisper::install(&bin_dir, &config, move |note| {
+                let _ = progress_tx.send(AppEvent::ToolProgress {
+                    tool: ToolKind::Whisper,
+                    note,
+                });
+            })
+            .await
+            .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ToolInstalled {
+                tool: ToolKind::Whisper,
+                result,
+            });
+        });
+    }
+
+    pub fn set_close_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.close_to_tray = enabled;
+        self.state.persist_settings();
+        cx.notify();
+    }
+
+    pub fn set_pot_server_autostart(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.pot_server_autostart = enabled;
+        self.state.persist_settings();
+        cx.notify();
+    }
+
+    pub fn pot_server_running(&self) -> bool {
+        self.pot_server.is_some()
+    }
+
+    fn start_pot_server_inner(&mut self) {
+        let bin = pot_server_path(&self.state.binary_paths.bin_dir);
+        let port = port_from_base_url(&self.state.po_token_config.base_url);
+        match ManagedPotServer::start(&bin, port) {
+            Ok(server) => {
+                self.pot_server = Some(server);
+                // Sunucunun dinlemeye başlaması için kısa bir süre sonra durumu yenile.
+                let base_url = self.state.po_token_config.base_url.clone();
+                let tx = self.state.event_tx.clone();
+                self.state.tokio_handle.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let status = check_pot_server_health(&base_url).await;
+                    let _ = tx.send(AppEvent::PotStatusUpdated(status));
+                });
+            }
+            Err(err) => {
+                self.state.push_toast(ToastLevel::Error, err.to_string(), None);
+            }
+        }
+    }
+
+    pub fn toggle_pot_server(&mut self, cx: &mut Context<Self>) {
+        if self.pot_server.take().is_none() {
+            self.start_pot_server_inner();
+        } else {
+            self.state.pot_status = None;
+        }
+        cx.notify();
+    }
+
+    /// Yerel PO Token sunucusunu (bgutil-pot) `bin/` klasörüne indirir.
+    pub fn install_pot_server(&mut self, cx: &mut Context<Self>) {
+        if self.state.installing_tool.is_some() {
+            return;
+        }
+        self.state.installing_tool = Some(ToolKind::PotServer);
+        self.state.tool_note = Some("Hazırlanıyor...".to_string());
+        cx.notify();
+
+        let bin_dir = self.state.binary_paths.bin_dir.clone();
+        let tx = self.state.event_tx.clone();
+        self.state.tokio_handle.spawn(async move {
+            let progress_tx = tx.clone();
+            let result = crate::engine::potoken::install_pot_server(&bin_dir, move |note| {
+                let _ = progress_tx.send(AppEvent::ToolProgress {
+                    tool: ToolKind::PotServer,
+                    note,
+                });
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ToolInstalled {
+                tool: ToolKind::PotServer,
+                result,
+            });
+        });
+    }
+
     pub fn set_max_concurrent(&mut self, count: usize, cx: &mut Context<Self>) {
         self.state.max_concurrent = count;
-        self.state.queue_manager.set_max_concurrent(count);
+        let handle = self.state.tokio_handle.clone();
+        self.state.queue_manager.set_max_concurrent(count, &handle);
         self.state.persist_settings();
         cx.notify();
     }
@@ -1268,14 +1553,9 @@ impl AppShell {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (primary, primary_foreground, sidebar_foreground, muted_foreground) = {
+        let (sidebar_foreground, muted_foreground) = {
             let theme = cx.theme();
-            (
-                theme.primary,
-                theme.primary_foreground,
-                theme.sidebar_foreground,
-                theme.muted_foreground,
-            )
+            (theme.sidebar_foreground, theme.muted_foreground)
         };
         let collapsed = self.state.sidebar_collapsed;
         let power = self.state.power_mode;
@@ -1322,16 +1602,9 @@ impl AppShell {
                         .items_center()
                         .gap_2()
                         .child(
-                            div()
-                                .flex()
+                            gpui_kit::img(app_logo())
                                 .flex_shrink_0()
-                                .items_center()
-                                .justify_center()
-                                .size(px(28.))
-                                .rounded(px(8.))
-                                .bg(primary)
-                                .text_color(primary_foreground)
-                                .child(Icon::new(IconName::ArrowDown).small()),
+                                .size(px(28.)),
                         )
                         .when(!collapsed, |this| {
                             this.child(
@@ -1605,29 +1878,53 @@ fn subscribe_trim_slider(
     })
 }
 
+/// Etkin izleme kaynaklarını tarar. `only_due` ise yalnızca tarama aralığı dolanlar taranır.
+/// Bir kaynağın hatası diğerlerini durdurmaz; hata o kaynağın sonucunda raporlanır.
 async fn scan_watchlist_entries(
     db: Database,
     ytdlp_path: PathBuf,
     cookies_path: PathBuf,
+    only_due: bool,
 ) -> anyhow::Result<Vec<WatchlistScanResult>> {
     let entries = db.list_watchlist()?;
     let cookies = cookies_path.is_file().then_some(cookies_path);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let mut results = Vec::new();
 
     for source in entries.into_iter().filter(|w| w.enabled) {
-        let fetched =
-            fetch_playlist_entries(&ytdlp_path, &source.url, cookies.as_deref(), 10).await?;
-        let mut new_entries = Vec::new();
-        for item in fetched {
-            if !db.is_video_archived(&item.video_id).unwrap_or(false) {
-                new_entries.push(item);
+        let due = source
+            .last_checked_at
+            .is_none_or(|last| now - last >= i64::from(source.interval_minutes.max(5)) * 60);
+        if only_due && !due {
+            continue;
+        }
+        match fetch_playlist_entries(&ytdlp_path, &source.url, cookies.as_deref(), 15).await {
+            Ok(fetched) => {
+                let new_entries = fetched
+                    .into_iter()
+                    .filter(|item| !db.is_video_known(&item.video_id).unwrap_or(false))
+                    .collect();
+                results.push(WatchlistScanResult {
+                    watchlist_id: source.id,
+                    source_name: source.name,
+                    new_entries,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                // Hatalı kaynağı bir sonraki aralığa kadar ertele, diğerlerine devam et.
+                let _ = db.update_watchlist_checked(source.id, source.new_items_found);
+                results.push(WatchlistScanResult {
+                    watchlist_id: source.id,
+                    source_name: source.name,
+                    new_entries: Vec::new(),
+                    error: Some(err.to_string()),
+                });
             }
         }
-        results.push(WatchlistScanResult {
-            watchlist_id: source.id,
-            source_name: source.name,
-            new_entries,
-        });
     }
     Ok(results)
 }
@@ -1650,4 +1947,16 @@ fn route_icon(route: NavRoute) -> IconName {
         NavRoute::History => IconName::HardDrive,
         NavRoute::Settings => IconName::Settings,
     }
+}
+
+/// Kenar çubuğu logosu: gömülü uygulama ikonu (bir kez çözülüp paylaşılır).
+fn app_logo() -> Arc<gpui_kit::Image> {
+    static LOGO: std::sync::OnceLock<Arc<gpui_kit::Image>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            crate::system::APP_ICON_PNG.to_vec(),
+        ))
+    })
+    .clone()
 }

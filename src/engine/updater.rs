@@ -93,7 +93,8 @@ impl BinaryPaths {
     /// Çalışan ikilinin yanındaki `bin/` veya çalışma dizinindeki `bin/` klasörünü çözer.
     pub fn resolve_default() -> Self {
         // exe yanındaki bin/ → üst klasörler (target/release/ içinden çalıştırınca proje kökü)
-        // → çalışma dizini. Hiçbiri yoksa eksik araçlar exe'nin yanına indirilir.
+        // → çalışma dizini → %LOCALAPPDATA%\ForkDownloader\bin. Hiçbiri yoksa eksik araçlar
+        // %LOCALAPPDATA% altına indirilir (MSI ile kurulan exe klasörü yazılabilir olmayabilir).
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -111,8 +112,8 @@ impl BinaryPaths {
                 return Self::from_bin_dir(candidate);
             }
         }
-        let fallback = exe_dir.unwrap_or_else(|| PathBuf::from(".")).join("bin");
-        Self::from_bin_dir(fallback)
+        let _ = exe_dir;
+        Self::from_bin_dir(crate::engine::app_data_dir().join("bin"))
     }
 
     pub fn check_status(&self) -> BinaryStatus {
