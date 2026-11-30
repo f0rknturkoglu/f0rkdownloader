@@ -32,12 +32,8 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
         None
     };
 
-    let header = page_header(
-        "İndirme Kuyruğu",
-        "120 FPS sanal liste üzerinde paralel indirme, hız, yüzde ve ETA yönetimi.",
-        clear_btn,
-        cx,
-    );
+    let header = page_header("İndirme Kuyruğu", clear_btn, cx);
+    let power = state.power_mode;
 
     let metrics_row = div()
         .h_flex()
@@ -51,14 +47,23 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
     let body = if state.queue.is_empty() {
         empty_state(
             IconName::GalleryVerticalEnd,
-            "Kuyruk şu anda boş",
-            "İndir sekmesinden bir video veya oynatma listesi başlattığınızda burada anlık ilerleme kartları görünecek.",
-            "yt-dlp + aria2c + GPU FFmpeg hazır",
+            "Kuyruk boş",
+            "İndir sekmesinden bir video başlattığınızda burada görünecek.",
             cx,
         )
         .into_any_element()
     } else {
-        let item_sizes = Rc::new(vec![size(px(900.), px(132.)); state.queue.len()]);
+        // Hata satırı olan kartlar daha yüksek; sabit yükseklik kartları üst üste bindiriyordu.
+        let item_sizes = Rc::new(
+            state
+                .queue
+                .iter()
+                .map(|i| {
+                    let h = if i.error_message.is_some() { 152. } else { 128. };
+                    size(px(900.), px(h))
+                })
+                .collect::<Vec<_>>(),
+        );
         div()
             .flex_1()
             .w_full()
@@ -83,7 +88,7 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
         .min_h_0()
         .gap_4()
         .child(header)
-        .child(metrics_row)
+        .when(power && !state.queue.is_empty(), |this| this.child(metrics_row))
         .child(body)
 }
 
@@ -142,7 +147,7 @@ fn render_queue_card(
             format!("{} / {}", format_bytes(dl), format_bytes(total))
         }
         (Some(dl), _) => format_bytes(dl),
-        _ => "Boyut hesaplanıyor".to_string(),
+        _ => String::new(),
     };
     let speed_text = format_speed(item.speed_bytes_per_sec);
     let eta_text = format_eta(item.eta_seconds);
@@ -178,13 +183,13 @@ fn render_queue_card(
         _ => None,
     };
 
-    let promote_button = if status == DownloadStatus::Queued {
+    let promote_button = if shell.state.power_mode && status == DownloadStatus::Queued {
         Some(
             Button::new(SharedString::from(format!("promote-{task_id}")))
                 .secondary()
                 .small()
                 .icon(IconName::ArrowUp)
-                .label("Öncelik Ver")
+                .tooltip("Öne al")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.promote_task(task_id, cx);
                 })),
@@ -199,6 +204,7 @@ fn render_queue_card(
                 .ghost()
                 .small()
                 .icon(IconName::Close)
+                .tooltip("İptal et")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.cancel_task(task_id, cx);
                 })),
@@ -278,16 +284,17 @@ fn render_queue_card(
                             .h_flex()
                             .gap_3()
                             .child(percent_text)
-                            .child("·")
-                            .child(bytes_text),
+                            .when(!bytes_text.is_empty(), |this| {
+                                this.child("·").child(bytes_text)
+                            }),
                     )
                     .child(
                         div()
                             .h_flex()
                             .gap_3()
-                            .child(format!("Hız: {speed_text}"))
+                            .child(speed_text)
                             .child("·")
-                            .child(format!("ETA: {eta_text}")),
+                            .child(format!("Kalan: {eta_text}")),
                     ),
             )
             .when_some(error_msg, |this, err| {
@@ -295,6 +302,7 @@ fn render_queue_card(
                     div()
                         .text_xs()
                         .text_color(danger)
+                        .truncate()
                         .child(err),
                 )
             }),

@@ -92,18 +92,27 @@ impl BinaryPaths {
 
     /// Çalışan ikilinin yanındaki `bin/` veya çalışma dizinindeki `bin/` klasörünü çözer.
     pub fn resolve_default() -> Self {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(parent) = exe.parent()
-        {
-            let candidate = parent.join("bin");
-            if candidate.exists() {
+        // exe yanındaki bin/ → üst klasörler (target/release/ içinden çalıştırınca proje kökü)
+        // → çalışma dizini. Hiçbiri yoksa eksik araçlar exe'nin yanına indirilir.
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        if let Some(dir) = &exe_dir {
+            for ancestor in dir.ancestors().take(4) {
+                let candidate = ancestor.join("bin");
+                if candidate.join("yt-dlp.exe").is_file() {
+                    return Self::from_bin_dir(candidate);
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            let candidate = cwd.join("bin");
+            if candidate.join("yt-dlp.exe").is_file() {
                 return Self::from_bin_dir(candidate);
             }
         }
-        let cwd_bin = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("bin");
-        Self::from_bin_dir(cwd_bin)
+        let fallback = exe_dir.unwrap_or_else(|| PathBuf::from(".")).join("bin");
+        Self::from_bin_dir(fallback)
     }
 
     pub fn check_status(&self) -> BinaryStatus {

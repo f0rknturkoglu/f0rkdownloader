@@ -12,7 +12,6 @@ use gpui_kit::{App, Div, Hsla, ParentElement as _, Styled as _, div, px};
 /// Tüm görünümlerde tutarlı sayfa başlığı oluşturur.
 pub fn page_header(
     title: &'static str,
-    subtitle: &'static str,
     action: Option<gpui_kit::AnyElement>,
     cx: &App,
 ) -> Div {
@@ -22,31 +21,18 @@ pub fn page_header(
         .w_full()
         .items_center()
         .justify_between()
-        .pb_4()
-        .border_b_1()
-        .border_color(theme.border)
+        .gap_3()
         .child(
             div()
-                .v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xl()
-                        .font_semibold()
-                        .text_color(theme.foreground)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(subtitle),
-                ),
+                .text_xl()
+                .font_semibold()
+                .text_color(theme.foreground)
+                .child(title),
         )
         .when_some(action, |this, el| this.child(el))
 }
 
-/// Standart koyu tema yüzey kartı konteyneri.
+/// Tema uyumlu yüzey kartı konteyneri.
 pub fn surface_card(cx: &App) -> Div {
     let theme = cx.theme();
     div()
@@ -54,16 +40,31 @@ pub fn surface_card(cx: &App) -> Div {
         .w_full()
         .p_4()
         .gap_3()
-        .rounded(theme.radius)
+        .rounded(theme.radius_lg)
         .bg(theme.group_box)
         .border_1()
         .border_color(theme.border)
+}
+
+/// Kart başlığı (ikon + metin).
+pub fn card_title(icon: IconName, title: &'static str, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .font_semibold()
+        .text_color(theme.foreground)
+        .child(Icon::new(icon).small())
+        .child(title)
 }
 
 /// Küçük durum rozeti (badge/pill) oluşturur.
 pub fn status_pill(label: impl Into<gpui_kit::SharedString>, accent: Hsla, fg: Hsla) -> Div {
     div()
         .h_flex()
+        .flex_shrink_0()
         .items_center()
         .px_2()
         .py(px(3.))
@@ -80,7 +81,6 @@ pub fn empty_state(
     icon: IconName,
     title: &'static str,
     description: &'static str,
-    phase_note: &'static str,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
@@ -109,15 +109,10 @@ pub fn empty_state(
         )
         .child(
             div()
-                .max_w(px(460.))
+                .max_w(px(420.))
                 .text_sm()
                 .text_center()
                 .text_color(theme.muted_foreground)
                 .child(description),
         )
-        .child(status_pill(
-            phase_note,
-            theme.secondary,
-            theme.secondary_foreground,
-        ))
 }

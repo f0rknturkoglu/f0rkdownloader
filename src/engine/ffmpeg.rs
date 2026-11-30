@@ -17,6 +17,7 @@ pub enum GpuEncoder {
 impl GpuEncoder {
     pub const ALL: &'static [Self] = &[Self::Auto, Self::Nvenc, Self::Amf, Self::Qsv, Self::Cpu];
 
+    #[allow(dead_code)]
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::Auto => "Otomatik (Önerilen)",
@@ -53,9 +54,12 @@ impl GpuEncoder {
     /// argümanını üretir; `Auto` veya `Cpu` durumunda kayıpsız birleştirme (`copy`) korunur.
     pub fn ytdlp_postprocessor_args(&self) -> Option<String> {
         match self {
-            Self::Nvenc => Some("ffmpeg:-hwaccel cuda -c:v h264_nvenc -preset p4 -c:a copy".to_string()),
-            Self::Amf => Some("ffmpeg:-c:v h264_amf -quality balanced -c:a copy".to_string()),
-            Self::Qsv => Some("ffmpeg:-hwaccel qsv -c:v h264_qsv -c:a copy".to_string()),
+            // Yalnızca birleştirme (Merger) çıktısına uygulanır; `ffmpeg:` tüm post-processor'lara
+            // (ses çıkarma, kapak gömme, metadata) yayılıp onları bozuyordu. `-hwaccel` bir girdi
+            // seçeneği olduğundan çıktı argümanı olarak verilemez.
+            Self::Nvenc => Some("Merger+ffmpeg_o:-c:v h264_nvenc -preset p4 -c:a copy".to_string()),
+            Self::Amf => Some("Merger+ffmpeg_o:-c:v h264_amf -quality balanced -c:a copy".to_string()),
+            Self::Qsv => Some("Merger+ffmpeg_o:-c:v h264_qsv -c:a copy".to_string()),
             Self::Auto | Self::Cpu => None,
         }
     }

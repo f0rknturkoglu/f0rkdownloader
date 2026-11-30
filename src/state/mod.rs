@@ -91,6 +91,8 @@ pub struct ToastMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedSettings {
+    /// `false` = Basit Mod (yalnızca kalite seçimi), `true` = Gelişmiş (Power User) Mod.
+    pub power_mode: bool,
     pub dark_mode: bool,
     pub gpu_encoder: GpuEncoder,
     pub release_channel: ReleaseChannel,
@@ -131,8 +133,8 @@ pub struct PersistedSettings {
 
 impl Default for PersistedSettings {
     fn default() -> Self {
-        let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
+            power_mode: false,
             dark_mode: true,
             gpu_encoder: GpuEncoder::Auto,
             release_channel: ReleaseChannel::Stable,
@@ -141,7 +143,7 @@ impl Default for PersistedSettings {
             embed_metadata: true,
             embed_thumbnail: true,
             max_concurrent: 3,
-            output_dir: base_dir.join("downloads"),
+            output_dir: default_output_dir(),
             po_token_enabled: false,
             po_token_base_url: "http://127.0.0.1:4416".to_string(),
             sponsorblock: SponsorBlockConfig::default(),
@@ -167,6 +169,19 @@ impl Default for PersistedSettings {
             fetch_comments: false,
         }
     }
+}
+
+/// Varsayılan indirme klasörü: `%USERPROFILE%\Downloads\ForkDownloader`.
+fn default_output_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .map(|home| home.join("Downloads").join("ForkDownloader"))
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("downloads")
+        })
 }
 
 /// İzleme listesi taraması sonucu bulunan yeni videolar.
@@ -218,6 +233,7 @@ pub enum AppEvent {
 pub struct AppState {
     pub active_route: NavRoute,
     pub sidebar_collapsed: bool,
+    pub power_mode: bool,
     pub dark_mode: bool,
     pub tokio_handle: tokio::runtime::Handle,
     pub event_tx: mpsc::UnboundedSender<AppEvent>,
@@ -234,6 +250,7 @@ pub struct AppState {
     pub output_dir: PathBuf,
     pub cookies_path: PathBuf,
     pub last_toast: Option<ToastMessage>,
+    pub last_toast_at: Option<std::time::Instant>,
 
     // Faz 2: Analiz & İndirme Motoru + Kuyruk
     pub is_analyzing: bool,
@@ -369,6 +386,7 @@ impl AppState {
         Self {
             active_route: NavRoute::Download,
             sidebar_collapsed: false,
+            power_mode: persisted.power_mode,
             dark_mode: persisted.dark_mode,
             tokio_handle,
             event_tx,
@@ -388,6 +406,7 @@ impl AppState {
             output_dir: persisted.output_dir,
             cookies_path,
             last_toast: None,
+            last_toast_at: None,
             is_analyzing: false,
             analyzed_media: None,
             selected_preset: persisted.selected_preset,
@@ -446,6 +465,7 @@ impl AppState {
             return;
         };
         let snapshot = PersistedSettings {
+            power_mode: self.power_mode,
             dark_mode: self.dark_mode,
             gpu_encoder: self.gpu_encoder,
             release_channel: self.release_channel,
@@ -537,6 +557,30 @@ impl AppState {
             title: title.into(),
             detail,
         });
+        self.last_toast_at = Some(std::time::Instant::now());
+    }
+
+    /// Süresi dolan bildirimi gizler; değişiklik olduysa `true` döner.
+    pub fn expire_toast(&mut self) -> bool {
+        let Some(toast) = &self.last_toast else {
+            return false;
+        };
+        let ttl = match toast.level {
+            ToastLevel::Error => std::time::Duration::from_secs(10),
+            ToastLevel::Warning => std::time::Duration::from_secs(7),
+            _ => std::time::Duration::from_secs(4),
+        };
+        if self.last_toast_at.is_some_and(|at| at.elapsed() >= ttl) {
+            self.last_toast = None;
+            self.last_toast_at = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn dismiss_toast(&mut self) {
+        self.last_toast = None;
+        self.last_toast_at = None;
     }
 
     pub fn active_trim_range(&self) -> Option<TrimRange> {
@@ -576,7 +620,13 @@ impl AppState {
             None
         };
 
-        let sponsorblock = if self.sponsorblock.remove_sponsors || self.sponsorblock.mark_chapters {
+        // Basit Mod: arayüzde görünmeyen gelişmiş seçenekler (kırpma, SponsorBlock, kodek,
+        // altyazı, canlı yayın, GPU yeniden kodlama, NFO/yorum arşivi) indirmeye uygulanmaz.
+        let power = self.power_mode;
+
+        let sponsorblock = if power
+            && (self.sponsorblock.remove_sponsors || self.sponsorblock.mark_chapters)
+        {
             self.sponsorblock.clone()
         } else {
             SponsorBlockConfig {
@@ -586,7 +636,8 @@ impl AppState {
             }
         };
 
-        let custom_format_id = if self
+        let custom_format_id = if power
+            && self
             .analyzed_media
             .as_ref()
             .is_some_and(|m| m.url == url)
@@ -604,32 +655,38 @@ impl AppState {
             quality_preset: self.selected_preset,
             format_selector: String::new(),
             custom_format_id,
-            codec_preference: self.codec_preference,
-            write_subtitles: self.write_subtitles,
-            embed_subtitles: self.embed_subtitles,
+            codec_preference: if power {
+                self.codec_preference
+            } else {
+                CodecPreference::Auto
+            },
+            write_subtitles: power && self.write_subtitles,
+            embed_subtitles: power && self.embed_subtitles,
             subtitle_langs: self.subtitle_langs.clone(),
             filename_template: self.filename_template.clone(),
             use_aria2c: self.use_aria2c,
             aria2c_path,
             ffmpeg_dir,
             gpu_encoder: match self.gpu_encoder {
+                _ if !power => GpuEncoder::Auto,
                 GpuEncoder::Auto => GpuEncoder::Auto,
                 _ => effective_gpu,
             },
             cookies_file,
-            trim: self.active_trim_range(),
+            trim: if power { self.active_trim_range() } else { None },
             sponsorblock,
             embed_metadata: self.embed_metadata,
             embed_thumbnail: self.embed_thumbnail,
             po_token_args: self.po_token_config.extractor_args(),
-            live_from_start: self.live_from_start,
-            wait_for_video_secs: (self.wait_for_video_secs > 0).then_some(self.wait_for_video_secs),
-            download_live_chat: self.download_live_chat,
+            live_from_start: power && self.live_from_start,
+            wait_for_video_secs: (power && self.wait_for_video_secs > 0)
+                .then_some(self.wait_for_video_secs),
+            download_live_chat: power && self.download_live_chat,
             rate_limit: Some(self.rate_limit.trim().to_string()).filter(|s| !s.is_empty()),
             proxy_url: Some(self.proxy_url.trim().to_string()).filter(|s| !s.is_empty()),
             retries: Some(self.max_retries),
-            write_info_json: self.generate_nfo || self.fetch_comments,
-            write_comments: self.fetch_comments,
+            write_info_json: power && (self.generate_nfo || self.fetch_comments),
+            write_comments: power && self.fetch_comments,
         }
     }
 
@@ -700,6 +757,7 @@ impl AppState {
         match event {
             AppEvent::Toast(toast) => {
                 self.last_toast = Some(toast);
+                self.last_toast_at = Some(std::time::Instant::now());
                 true
             }
             AppEvent::BinaryStatusRefreshed(status) => {
@@ -707,8 +765,7 @@ impl AppState {
                 true
             }
             AppEvent::BinaryDownloadProgress(note) => {
-                self.binary_download_note = Some(note.clone());
-                self.push_toast(ToastLevel::Info, note, None);
+                self.binary_download_note = Some(note);
                 true
             }
             AppEvent::BinaryDownloadFinished(result) => {
@@ -742,7 +799,6 @@ impl AppState {
                 self.is_analyzing = false;
                 self.analyzed_thumbnail_path = None;
                 self.selected_custom_format_id = None;
-                let title = meta.title.clone();
                 if let Some(dur) = meta.duration_seconds
                     && dur > 0
                 {
@@ -751,7 +807,6 @@ impl AppState {
                     self.trim_end_sec = Some(dur);
                 }
                 self.analyzed_media = Some(meta);
-                self.push_toast(ToastLevel::Success, format!("Analiz tamamlandı: {title}"), None);
                 true
             }
             AppEvent::MetadataFailed(err) => {
@@ -892,7 +947,7 @@ impl AppState {
                             }
 
                             if let Some(media_path) = output_file.clone() {
-                                let write_nfo = self.generate_nfo;
+                                let write_nfo = self.power_mode && self.generate_nfo;
                                 let db_opt = self.db.clone();
                                 let tx = self.event_tx.clone();
                                 let vid_clone = video_id.clone();
@@ -919,7 +974,8 @@ impl AppState {
                                 });
                             }
 
-                            if self.whisper_config.enabled
+                            if self.power_mode
+                                && self.whisper_config.enabled
                                 && let Some(media_path) = output_file
                             {
                                 let cfg = self.whisper_config.clone();
@@ -952,7 +1008,10 @@ impl AppState {
                     Ok(out_path) => {
                         self.push_toast(
                             ToastLevel::Success,
-                            format!("Whisper transkripti hazır: {}", out_path.display()),
+                            format!(
+                                "Transkript hazır: {}",
+                                out_path.file_name().unwrap_or_default().to_string_lossy()
+                            ),
                             None,
                         );
                     }
@@ -1083,11 +1142,7 @@ impl AppState {
                 match res {
                     Ok(path) => {
                         self.reload_history();
-                        self.push_toast(
-                            ToastLevel::Success,
-                            format!("NFO yan dosyası yazıldı: {}", path.display()),
-                            None,
-                        );
+                        let _ = path;
                     }
                     Err(err) => {
                         self.push_toast(
@@ -1100,10 +1155,7 @@ impl AppState {
                 true
             }
             AppEvent::TrayAction(cmd) => match cmd {
-                TrayCommand::ShowWindow => {
-                    self.push_toast(ToastLevel::Info, "ForkDownloader penceresi etkin.", None);
-                    true
-                }
+                TrayCommand::ShowWindow => false,
                 TrayCommand::OpenQueue => {
                     self.active_route = NavRoute::Queue;
                     true
@@ -1244,6 +1296,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let db = Database::open_in_memory().expect("db");
         let mut state = AppState::with_database(rt.handle().clone(), Some(db));
+        state.power_mode = true;
         state.po_token_config.enabled = true;
         state.trim_enabled = true;
         state.trim_start_sec = 20;
@@ -1272,11 +1325,36 @@ mod tests {
     }
 
     #[test]
+    fn simple_mode_ignores_hidden_power_user_options() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let db = Database::open_in_memory().expect("db");
+        let mut state = AppState::with_database(rt.handle().clone(), Some(db));
+        assert!(!state.power_mode);
+        state.trim_enabled = true;
+        state.sponsorblock.remove_sponsors = true;
+        state.write_subtitles = true;
+        state.gpu_encoder = GpuEncoder::Nvenc;
+        state.selected_preset = QualityPreset::Hd720p;
+
+        let req = state.build_download_request(
+            "https://youtube.com/watch?v=simple1".to_string(),
+            None,
+            None,
+        );
+        assert_eq!(req.quality_preset, QualityPreset::Hd720p);
+        assert!(req.trim.is_none());
+        assert!(!req.sponsorblock.remove_sponsors);
+        assert!(!req.write_subtitles);
+        assert_eq!(req.gpu_encoder, GpuEncoder::Auto);
+    }
+
+    #[test]
     fn promotes_queued_item_and_handles_external_enqueue() {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let db = Database::open_in_memory().expect("db");
         let mut state = AppState::with_database(rt.handle().clone(), Some(db));
         state.notifications_enabled = false;
+        state.power_mode = true;
         state.codec_preference = crate::engine::ytdlp::CodecPreference::Vp9;
         state.rate_limit = "3M".to_string();
         state.generate_nfo = true;

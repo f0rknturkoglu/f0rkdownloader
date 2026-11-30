@@ -126,9 +126,12 @@ pub fn open_in_explorer(path: &std::path::Path) {
     {
         let target = path.to_path_buf();
         std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt as _;
             let mut cmd = std::process::Command::new("explorer.exe");
             if target.is_file() {
-                cmd.arg(format!("/select,{}", target.display()));
+                // explorer.exe kendi argüman ayrıştırıcısını kullanır; Rust'ın otomatik
+                // tırnaklaması (`"/select,C:\a b"`) boşluklu yollarda yanlış klasörü açar.
+                cmd.raw_arg(format!("/select,\"{}\"", target.display()));
             } else {
                 let dir = if target.exists() {
                     target

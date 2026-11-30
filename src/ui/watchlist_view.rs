@@ -32,12 +32,7 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
             this.scan_watchlist_now(cx);
         }));
 
-    let header = page_header(
-        "İzleme Listesi",
-        "Takip edilen YouTube kanalları ve oynatma listeleri her 15 dakikada bir SQLite arşiv kontrolüyle taranır.",
-        Some(scan_btn.into_any_element()),
-        cx,
-    );
+    let header = page_header("İzleme Listesi", Some(scan_btn.into_any_element()), cx);
 
     let add_btn = Button::new("add-watchlist-btn")
         .primary()
@@ -66,9 +61,8 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
     let body = if state.watchlist.is_empty() {
         empty_state(
             IconName::Eye,
-            "Henüz takip edilen kanal yok",
-            "Eklediğiniz kanallar arka planda taranır; yalnızca daha önce indirilmemiş videolar otomatik olarak kuyruğa alınır.",
-            "SQLite Arşiv Tekilleştirme Etkin",
+            "Takip edilen kanal yok",
+            "Eklenen kanallar 15 dakikada bir taranır; yeni videolar otomatik indirilir.",
             cx,
         )
         .into_any_element()

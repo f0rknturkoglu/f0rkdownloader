@@ -70,17 +70,15 @@ impl AppShell {
         let mut state = AppState::new(tokio_handle);
 
         let url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(
-                "https://www.youtube.com/watch?v=... veya çoklu URL / .txt sürükle-bırak",
-            )
+            InputState::new(window, cx).placeholder("YouTube bağlantısını yapıştırın")
         });
         let watchlist_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://www.youtube.com/@kanal veya oynatma listesi URL'si")
+                .placeholder("Kanal veya oynatma listesi bağlantısı")
         });
         let history_search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Başlık, kanal, açıklama veya yorum içinde FTS5 ara...")
+                .placeholder("Geçmişte ara...")
         });
         let initial_sub_langs = state.subtitle_langs.clone();
         let subtitle_langs_input = cx.new(|cx| {
@@ -98,13 +96,13 @@ impl AppShell {
         let rate_limit_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(initial_rate)
-                .placeholder("Örn: 5M, 500K (boş = sınırsız)")
+                .placeholder("Sınırsız (örn. 5M)")
         });
         let initial_proxy = state.proxy_url.clone();
         let proxy_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(initial_proxy)
-                .placeholder("Örn: socks5://127.0.0.1:9050 veya http://127.0.0.1:8080")
+                .placeholder("Yok (örn. socks5://127.0.0.1:9050)")
         });
         let initial_sched_start = state.schedule_start_hhmm.clone();
         let schedule_start_input = cx.new(|cx| {
@@ -134,7 +132,11 @@ impl AppShell {
 
         let enter_sub = cx.subscribe(&url_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.analyze_current_url(cx);
+                if this.state.power_mode {
+                    this.analyze_current_url(cx);
+                } else {
+                    this.quick_download_current_url(cx);
+                }
             }
         });
         let watchlist_enter_sub =
@@ -267,7 +269,7 @@ impl AppShell {
                                         } else {
                                             shell.state.push_toast(
                                                 ToastLevel::Info,
-                                                "Panodaki YouTube bağlantısı URL alanına aktarıldı.",
+                                                "Panodaki bağlantı yapıştırıldı.",
                                                 Some(url_owned),
                                             );
                                             changed = true;
@@ -275,6 +277,9 @@ impl AppShell {
                                     }
                                 }
                                 if run_schedule && shell.state.dispatch_queued_if_scheduled() > 0 {
+                                    changed = true;
+                                }
+                                if shell.state.expire_toast() {
                                     changed = true;
                                 }
                                 if changed {
@@ -444,15 +449,33 @@ impl AppShell {
         cx.notify();
     }
 
-    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.state.dark_mode = !self.state.dark_mode;
-        let next_mode = if self.state.dark_mode {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        Theme::change(next_mode, None, cx);
+    pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dark = !self.state.dark_mode;
+        self.set_dark_mode(dark, window, cx);
+    }
+
+    pub fn set_dark_mode(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.dark_mode = dark;
+        let mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+        Theme::change(mode, Some(window), cx);
         self.state.persist_settings();
+        cx.notify();
+    }
+
+    pub fn set_power_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.state.power_mode == enabled {
+            return;
+        }
+        self.state.power_mode = enabled;
+        if !enabled && self.state.active_route == NavRoute::Watchlist {
+            self.state.active_route = NavRoute::Download;
+        }
+        self.state.persist_settings();
+        cx.notify();
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.state.dismiss_toast();
         cx.notify();
     }
 
@@ -461,7 +484,7 @@ impl AppShell {
         let ready = self.state.binary_status.ready_count();
         self.state.push_toast(
             ToastLevel::Info,
-            format!("bin/ taraması tamamlandı: {ready}/3 araç hazır"),
+            format!("{ready}/3 araç hazır"),
             None,
         );
         if self.state.binary_status.ffmpeg_found {
@@ -480,11 +503,6 @@ impl AppShell {
             return;
         }
         self.state.is_downloading_binaries = true;
-        self.state.push_toast(
-            ToastLevel::Info,
-            "Eksik araçlar bin/ klasörüne indiriliyor...",
-            None,
-        );
         cx.notify();
 
         let paths = self.state.binary_paths.clone();
@@ -507,7 +525,7 @@ impl AppShell {
         if url.is_empty() {
             self.state.push_toast(
                 ToastLevel::Warning,
-                "Lütfen önce bir YouTube URL'si girin.",
+                "Önce bir bağlantı girin.",
                 None,
             );
             cx.notify();
@@ -525,11 +543,6 @@ impl AppShell {
 
         self.state.is_analyzing = true;
         self.state.analyzed_media = None;
-        self.state.push_toast(
-            ToastLevel::Info,
-            "Video bilgisi yt-dlp --dump-single-json ile analiz ediliyor...",
-            None,
-        );
         cx.notify();
 
         let ytdlp_path = self.state.binary_paths.ytdlp.clone();
@@ -569,7 +582,7 @@ impl AppShell {
         if raw.is_empty() {
             self.state.push_toast(
                 ToastLevel::Warning,
-                "Lütfen indirmek için bir YouTube URL'si girin.",
+                "Önce bir bağlantı girin.",
                 None,
             );
             cx.notify();
@@ -671,11 +684,6 @@ impl AppShell {
                 self.state.event_tx.clone(),
                 &self.state.tokio_handle,
             );
-            self.state.push_toast(
-                ToastLevel::Success,
-                "İndirme kuyruğa eklendi ve başlatıldı.",
-                None,
-            );
         } else {
             self.state.push_toast(
                 ToastLevel::Info,
@@ -689,32 +697,33 @@ impl AppShell {
 
     pub fn promote_task(&mut self, task_id: u64, cx: &mut Context<Self>) {
         if self.state.promote_queue_item(task_id) {
-            self.state.push_toast(
-                ToastLevel::Info,
-                format!("Görev #{task_id} sırada önceliklendirildi."),
-                None,
-            );
             cx.notify();
         }
     }
 
     pub fn pause_task(&mut self, task_id: u64, cx: &mut Context<Self>) {
-        self.state.queue_manager.pause_task(task_id);
-        self.state.push_toast(
-            ToastLevel::Info,
-            format!("Görev #{task_id} duraklatılıyor..."),
-            None,
-        );
+        if self.state.queue_manager.is_tracked(task_id) {
+            self.state.queue_manager.pause_task(task_id);
+        } else if let Some(item) = self.state.queue.iter_mut().find(|i| i.id == task_id) {
+            // Zamanlayıcı nedeniyle hiç başlatılmamış görev: motorda karşılığı yok.
+            item.status = crate::engine::ytdlp::DownloadStatus::Paused;
+            item.stage_note = Some("Duraklatıldı".to_string());
+            let snapshot = item.clone();
+            self.state.persist_queue_item(&snapshot);
+        }
         cx.notify();
     }
 
     pub fn resume_task(&mut self, task_id: u64, cx: &mut Context<Self>) {
+        if self.state.queue_manager.is_tracked(task_id) {
+            return;
+        }
         let Some(item) = self.state.queue.iter_mut().find(|i| i.id == task_id) else {
             return;
         };
         item.status = crate::engine::ytdlp::DownloadStatus::Queued;
         item.error_message = None;
-        item.stage_note = Some("Kaldığı yerden devam ediliyor...".to_string());
+        item.stage_note = None;
         let request = item.request.clone();
 
         self.state.queue_manager.start_task(
@@ -728,10 +737,13 @@ impl AppShell {
     }
 
     pub fn cancel_task(&mut self, task_id: u64, cx: &mut Context<Self>) {
+        let tracked = self.state.queue_manager.is_tracked(task_id);
         self.state.queue_manager.cancel_task(task_id);
         self.state.remove_persisted_queue_item(task_id);
-        if let Some(item) = self.state.queue.iter_mut().find(|i| i.id == task_id)
-            && item.status == crate::engine::ytdlp::DownloadStatus::Queued
+        // Duraklatılmış / geri yüklenmiş görevlerin çalışan süreci yok; durumu doğrudan güncelle.
+        if !tracked
+            && let Some(item) = self.state.queue.iter_mut().find(|i| i.id == task_id)
+            && !item.status.is_terminal()
         {
             item.status = crate::engine::ytdlp::DownloadStatus::Cancelled;
             item.stage_note = Some("İptal Edildi".to_string());
@@ -879,11 +891,6 @@ impl AppShell {
         };
 
         self.state.is_scanning_watchlist = true;
-        self.state.push_toast(
-            ToastLevel::Info,
-            "İzleme listesindeki kanallar/oynatma listeleri taranıyor...",
-            None,
-        );
         cx.notify();
 
         let ytdlp_path = self.state.binary_paths.ytdlp.clone();
@@ -937,44 +944,24 @@ impl AppShell {
         self.state.max_concurrent = count;
         self.state.queue_manager.set_max_concurrent(count);
         self.state.persist_settings();
-        self.state.push_toast(
-            ToastLevel::Info,
-            format!("Eşzamanlı indirme limiti: {count}"),
-            None,
-        );
         cx.notify();
     }
 
     pub fn set_gpu_encoder(&mut self, encoder: GpuEncoder, cx: &mut Context<Self>) {
         self.state.gpu_encoder = encoder;
         self.state.persist_settings();
-        self.state.push_toast(
-            ToastLevel::Success,
-            format!("FFmpeg kodlayıcı güncellendi: {}", encoder.display_name()),
-            None,
-        );
         cx.notify();
     }
 
     pub fn set_release_channel(&mut self, channel: ReleaseChannel, cx: &mut Context<Self>) {
         self.state.release_channel = channel;
         self.state.persist_settings();
-        self.state.push_toast(
-            ToastLevel::Info,
-            format!("yt-dlp kanalı seçildi: {}", channel.display_name()),
-            None,
-        );
         cx.notify();
     }
 
     pub fn set_output_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.state.output_dir = dir.clone();
         self.state.persist_settings();
-        self.state.push_toast(
-            ToastLevel::Success,
-            format!("İndirme klasörü güncellendi: {}", dir.display()),
-            None,
-        );
         cx.notify();
     }
 
@@ -1006,11 +993,6 @@ impl AppShell {
             return;
         }
         self.state.is_authenticating = true;
-        self.state.push_toast(
-            ToastLevel::Info,
-            "YouTube oturum penceresi (WebView2) açılıyor...",
-            None,
-        );
         cx.notify();
 
         let cookies_path = self.state.cookies_path.clone();
@@ -1047,12 +1029,6 @@ impl AppShell {
     pub fn set_po_token_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.state.po_token_config.enabled = enabled;
         self.state.persist_settings();
-        let label = if enabled {
-            "PO Token (bgutil) etkinleştirildi."
-        } else {
-            "PO Token (bgutil) devre dışı bırakıldı."
-        };
-        self.state.push_toast(ToastLevel::Info, label, None);
         cx.notify();
     }
 
@@ -1106,12 +1082,6 @@ impl AppShell {
     pub fn set_smart_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.state.smart_mode_enabled = enabled;
         self.state.persist_settings();
-        let msg = if enabled {
-            "Akıllı Mod etkin: Panodaki veya Keşfet'teki bağlantılar hemen indirilir."
-        } else {
-            "Akıllı Mod devre dışı."
-        };
-        self.state.push_toast(ToastLevel::Info, msg, None);
         cx.notify();
     }
 
@@ -1208,11 +1178,6 @@ impl AppShell {
             let status = check_pot_server_health(&base_url).await;
             let _ = tx.send(AppEvent::PotStatusUpdated(status));
         });
-        self.state.push_toast(
-            ToastLevel::Info,
-            "PO Token sunucu ve eklenti durumu kontrol ediliyor...",
-            None,
-        );
         cx.notify();
     }
 
@@ -1221,11 +1186,6 @@ impl AppShell {
             return;
         }
         self.state.is_installing_pot_plugin = true;
-        self.state.push_toast(
-            ToastLevel::Info,
-            "bgutil-ytdlp-pot-provider eklentisi GitHub'dan indiriliyor...",
-            None,
-        );
         cx.notify();
 
         let dir = ytdlp_plugins_dir();
@@ -1244,11 +1204,6 @@ impl AppShell {
     pub fn open_youtube_explore(&mut self, cx: &mut Context<Self>) {
         let tx = self.state.event_tx.clone();
         let auto_start = true;
-        self.state.push_toast(
-            ToastLevel::Info,
-            "YouTube Keşfet penceresi açılıyor...",
-            None,
-        );
         cx.notify();
 
         let (exp_tx, mut exp_rx) = tokio::sync::mpsc::unbounded_channel::<ExploreEnqueueRequest>();
@@ -1323,12 +1278,19 @@ impl AppShell {
             )
         };
         let collapsed = self.state.sidebar_collapsed;
-        let queue_count = self.state.queue.len();
+        let power = self.state.power_mode;
+        let pending_count = self
+            .state
+            .queue
+            .iter()
+            .filter(|i| !i.status.is_terminal())
+            .count();
         let auth_label = self.state.auth_status.summary_label();
 
         let menu_items: Vec<SidebarMenuItem> = NavRoute::ALL
             .iter()
             .copied()
+            .filter(|route| power || *route != NavRoute::Watchlist)
             .map(|route| {
                 let active = self.state.active_route == route;
                 let mut item = SidebarMenuItem::new(route.label())
@@ -1338,14 +1300,10 @@ impl AppShell {
                         this.set_route(route, cx);
                     }));
 
-                if route == NavRoute::Queue {
+                if route == NavRoute::Queue && pending_count > 0 {
                     item = item.suffix(move |_, cx| {
                         let t = cx.theme();
-                        status_pill(
-                            queue_count.to_string(),
-                            t.secondary,
-                            t.secondary_foreground,
-                        )
+                        status_pill(pending_count.to_string(), t.primary, t.primary_foreground)
                     });
                 }
 
@@ -1366,6 +1324,7 @@ impl AppShell {
                         .child(
                             div()
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .justify_center()
                                 .size(px(28.))
@@ -1377,71 +1336,34 @@ impl AppShell {
                         .when(!collapsed, |this| {
                             this.child(
                                 div()
-                                    .v_flex()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_bold()
-                                            .text_color(sidebar_foreground)
-                                            .child("ForkDownloader"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted_foreground)
-                                            .child("GPUI · Saf Rust"),
-                                    ),
+                                    .text_sm()
+                                    .font_bold()
+                                    .text_color(sidebar_foreground)
+                                    .child("ForkDownloader"),
                             )
                         }),
                 ),
             )
-            .child(
-                SidebarGroup::new("Gezinme")
-                    .child(SidebarMenu::new().children(menu_items)),
-            )
+            .child(SidebarGroup::new("Menü").child(SidebarMenu::new().children(menu_items)))
             .footer(
                 SidebarFooter::new().child(
                     div()
-                        .v_flex()
+                        .h_flex()
                         .w_full()
-                        .gap_1()
-                        .when(!collapsed, |this| {
-                            this.child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .text_color(sidebar_foreground)
-                                    .child(Icon::new(IconName::CircleUser).small())
-                                    .child(auth_label),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_foreground)
-                                    .child("v0.2 · Faz 1–8 Tam Sürüm"),
-                            )
-                        })
-                        .when(collapsed, |this| {
-                            this.items_center()
-                                .child(Icon::new(IconName::CircleUser).small())
-                        }),
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(muted_foreground)
+                        .child(Icon::new(IconName::CircleUser).small())
+                        .when(!collapsed, |this| this.child(auth_label)),
                 ),
             )
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (foreground, muted_foreground, secondary, secondary_foreground) = {
-            let theme = cx.theme();
-            (
-                theme.foreground,
-                theme.muted_foreground,
-                theme.secondary,
-                theme.secondary_foreground,
-            )
-        };
-        let ready = self.state.binary_status.ready_count();
+        let foreground = cx.theme().foreground;
+        let tools_missing = !self.state.binary_status.yt_dlp_found;
+        let power = self.state.power_mode;
         let theme_icon = if self.state.dark_mode {
             IconName::Sun
         } else {
@@ -1460,9 +1382,19 @@ impl AppShell {
             .ghost()
             .small()
             .icon(theme_icon)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_theme(cx);
+            .tooltip(if self.state.dark_mode { "Açık tema" } else { "Koyu tema" })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_theme(window, cx);
             }));
+
+        let mode_btn = |id: &'static str, label: &'static str, selected: bool| {
+            let btn = Button::new(id).xsmall().label(label);
+            if selected { btn.primary() } else { btn.ghost() }
+        };
+        let simple_btn = mode_btn("mode-simple-btn", "Basit", !power)
+            .on_click(cx.listener(|this, _, _, cx| this.set_power_mode(false, cx)));
+        let power_btn = mode_btn("mode-power-btn", "Gelişmiş", power)
+            .on_click(cx.listener(|this, _, _, cx| this.set_power_mode(true, cx)));
 
         TitleBar::new().child(
             div()
@@ -1476,19 +1408,15 @@ impl AppShell {
                         .h_flex()
                         .items_center()
                         .gap_2()
-                        .child(toggle_sidebar_btn)
+                        // Başlık çubuğu Windows'ta sürükleme alanı (HTCAPTION) olarak işaretli;
+                        // `occlude` olmadan altındaki butonlar tıklamayı hiç almıyor.
+                        .child(div().occlude().child(toggle_sidebar_btn))
                         .child(
                             div()
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(foreground)
                                 .child("ForkDownloader"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_foreground)
-                                .child(format!("· {}", self.state.active_route.label())),
                         ),
                 )
                 .child(
@@ -1496,11 +1424,27 @@ impl AppShell {
                         .h_flex()
                         .items_center()
                         .gap_2()
-                        .child(status_pill(
-                            format!("bin: {ready}/3"),
-                            secondary,
-                            secondary_foreground,
-                        ))
+                        .occlude()
+                        .when(tools_missing, |this| {
+                            this.child(
+                                Button::new("tools-missing-btn")
+                                    .xsmall()
+                                    .warning()
+                                    .icon(IconName::TriangleAlert)
+                                    .label("yt-dlp eksik")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_route(NavRoute::Settings, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(simple_btn)
+                                .child(power_btn),
+                        )
                         .child(toggle_theme_btn),
                 ),
         )
@@ -1515,42 +1459,56 @@ impl AppShell {
             NavRoute::Settings => settings_view::render(self, cx).into_any_element(),
         }
     }
+
+    fn render_toast(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let toast = self.state.last_toast.as_ref()?;
+        let theme = cx.theme();
+        let (accent, icon) = match toast.level {
+            ToastLevel::Success => (theme.success, IconName::CircleCheck),
+            ToastLevel::Warning => (theme.warning, IconName::TriangleAlert),
+            ToastLevel::Error => (theme.danger, IconName::CircleX),
+            ToastLevel::Info => (theme.primary, IconName::Info),
+        };
+        let (bg, border, fg, radius) = (theme.popover, theme.border, theme.popover_foreground, theme.radius);
+
+        let close_btn = Button::new("toast-close-btn")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Close)
+            .on_click(cx.listener(|this, _, _, cx| this.dismiss_toast(cx)));
+
+        Some(
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .pl_3()
+                .pr_1()
+                .py_1()
+                .rounded(radius)
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_sm()
+                .text_color(fg)
+                .child(div().text_color(accent).child(Icon::new(icon).small()))
+                .child(div().flex_1().min_w_0().truncate().child(toast.title.clone()))
+                .child(close_btn)
+                .into_any_element(),
+        )
+    }
 }
 
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (bg, fg, toast_banner) = {
+        let (bg, fg) = {
             let theme = cx.theme();
-            let toast = self.state.last_toast.as_ref().map(|toast| {
-                let accent = match toast.level {
-                    ToastLevel::Success => theme.success,
-                    ToastLevel::Warning => theme.warning,
-                    ToastLevel::Error => theme.danger,
-                    ToastLevel::Info => theme.secondary,
-                };
-                let toast_fg = match toast.level {
-                    ToastLevel::Success => theme.success_foreground,
-                    ToastLevel::Warning => theme.warning_foreground,
-                    ToastLevel::Error => theme.danger_foreground,
-                    ToastLevel::Info => theme.foreground,
-                };
-                div()
-                    .h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded(theme.radius)
-                    .bg(accent)
-                    .text_xs()
-                    .text_color(toast_fg)
-                    .child(toast.title.clone())
-            });
-            (theme.background, theme.foreground, toast)
+            (theme.background, theme.foreground)
         };
 
         let is_queue_route = self.state.active_route == NavRoute::Queue;
+        let toast_banner = self.render_toast(cx);
         let title_bar = self.render_title_bar(cx);
         let sidebar = self.render_sidebar(cx);
         let active_page = self.render_active_page(cx);

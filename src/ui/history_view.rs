@@ -13,8 +13,6 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
         muted_foreground,
         secondary,
         secondary_foreground,
-        success,
-        success_foreground,
     ) = {
         let theme = cx.theme();
         (
@@ -22,8 +20,6 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
             theme.muted_foreground,
             theme.secondary,
             theme.secondary_foreground,
-            theme.success,
-            theme.success_foreground,
         )
     };
 
@@ -39,27 +35,14 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
             .into_any_element()
     });
 
-    let header = page_header(
-        "İndirme Geçmişi",
-        "Tamamlanan tüm medya dosyaları, kanal klasörleri ve yerel SQLite arşivi.",
-        clear_btn,
-        cx,
-    );
+    let header = page_header("İndirme Geçmişi", clear_btn, cx);
 
     let output_dir_open = state.output_dir.clone();
-    let pick_dir_btn = Button::new("hist-pick-dir-btn")
-        .secondary()
-        .small()
-        .icon(IconName::Folder)
-        .label("Klasör Seç")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.pick_output_directory(cx);
-        }));
     let open_dir_btn = Button::new("hist-open-dir-btn")
         .ghost()
         .small()
         .icon(IconName::FolderOpen)
-        .label("Aç")
+        .label("Klasörü Aç")
         .on_click(cx.listener(move |this, _, _, cx| {
             this.open_path_in_explorer(output_dir_open.clone(), cx);
         }));
@@ -78,25 +61,14 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
                         .cleanable(true),
                 ),
             )
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(muted_foreground)
-                    .child(state.output_dir.display().to_string())
-                    .child(pick_dir_btn)
-                    .child(open_dir_btn),
-            ),
+            .child(open_dir_btn),
     );
 
     let body = if state.history.is_empty() {
         empty_state(
             IconName::HardDrive,
-            "Henüz eşleşen indirme kaydı yok",
-            "İndirilen videolar kanal adına göre klasörlenir ve yerel SQLite veritabanında arşivlenir.",
-            "rusqlite · --download-archive Etkin",
+            "Kayıt bulunamadı",
+            "Tamamlanan indirmeler burada listelenir.",
             cx,
         )
         .into_any_element()
@@ -119,7 +91,7 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
                     .ghost()
                     .small()
                     .icon(IconName::FolderOpen)
-                    .label("Gezginde Aç")
+                    .tooltip("Gezginde göster")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_path_in_explorer(reveal_target.clone(), cx);
                     }));
@@ -128,7 +100,7 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
                     .secondary()
                     .small()
                     .icon(IconName::ArrowDown)
-                    .label("Tekrar İndir")
+                    .tooltip("Tekrar indir")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.redownload_history_item(
                             url.clone(),
@@ -142,6 +114,7 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
                     .ghost()
                     .small()
                     .icon(IconName::Close)
+                    .tooltip("Geçmişten sil")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.delete_history_item(id, cx);
                     }));
@@ -173,9 +146,7 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
                                         .gap_2()
                                         .text_xs()
                                         .text_color(muted_foreground)
-                                        .child(item.channel.clone())
-                                        .child("·")
-                                        .child(item.video_id.clone()),
+                                        .child(item.channel.clone()),
                                 ),
                         )
                         .child(
@@ -187,11 +158,6 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement 
                                     item.quality.clone(),
                                     secondary,
                                     secondary_foreground,
-                                ))
-                                .child(status_pill(
-                                    item.status.clone(),
-                                    success,
-                                    success_foreground,
                                 ))
                                 .child(open_explorer_btn)
                                 .child(redownload_btn)

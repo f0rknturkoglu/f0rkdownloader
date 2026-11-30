@@ -1,3 +1,6 @@
+// Windows'ta GUI alt sistemi: uygulama açılırken arkada konsol (PowerShell/cmd) penceresi açılmaz.
+#![windows_subsystem = "windows"]
+
 mod auth;
 mod db;
 mod engine;
